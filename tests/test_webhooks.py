@@ -90,7 +90,7 @@ def test_alta_no_repite_la_historia_ni_se_duplica(sus):
 
 
 def estado(id_=7):
-    return EstadoConcesion(id_, "rmd", 200_000_000, date(2026, 11, 3), date(2026, 12, 3), True, True,
+    return EstadoConcesion(id_, "org1", 200_000_000, date(2026, 11, 3), date(2026, 12, 3), True, True,
                            150_000_000, 120_000_000, 1_000_000)
 
 
@@ -102,32 +102,32 @@ def test_saldo_bajo_sale_del_aviso_de_perdida(sus):
     [e] = [x for x in entregas(sus) if x["tipo"] != "uso.diario"]
     cuerpo = json.loads(e["cuerpo"])
     assert e["tipo"] == "saldo.bajo" and cuerpo["id"] == e["evento"]
-    assert cuerpo["datos"] == {"cuenta": "rmd", "concesion": 7, "quedan_usd": "150.0000", "vence": "2026-12-03",
+    assert cuerpo["datos"] == {"cuenta": "org1", "concesion": 7, "quedan_usd": "150.0000", "vence": "2026-12-03",
                                "se_pierden_usd": "120.0000", "dias": 7}
 
 
 def test_cuenta_cambio_y_llave_rotada_solo_de_sus_proyectos(sus):
-    admin.rotar(sus, "crm-api", "Ariel (chat)", "rota")
-    admin.rotar(sus, "otro", "Ariel (chat)", "rota")
-    admin.baja(sus, "crm-tareas", "Ariel (chat)", "baja")
+    admin.rotar(sus, "crm-api", "admin", "rota")
+    admin.rotar(sus, "otro", "admin", "rota")
+    admin.baja(sus, "crm-tareas", "admin", "baja")
     with sus.begin() as c:
         c.execute(insert(cambio).values(ts=T, ordenado_por="pasarela (automático)", cita="x", accion="cuenta-en-uso",
-                                        detalle=json.dumps({"accion": "cuenta-en-uso", "antes": "rmd",
-                                                            "ahora": "urtaza"})))
+                                        detalle=json.dumps({"accion": "cuenta-en-uso", "antes": "org1",
+                                                            "ahora": "org2"})))
     wh.generar(sus, t=T)
     tipos = [(e["tipo"], json.loads(e["cuerpo"])["datos"]) for e in entregas(sus) if e["tipo"] != "uso.diario"]
     assert [t for t, _ in tipos] == ["llave.rotada", "llave.rotada", "cuenta.cambio"]
     assert tipos[0][1]["proyecto"] == "crm-api" and tipos[0][1]["accion"] == "rotar"
-    assert tipos[0][1]["por"] == "Ariel (chat)" and "pia_" not in json.dumps(tipos)
+    assert tipos[0][1]["por"] == "admin" and "pia_" not in json.dumps(tipos)
     assert tipos[1][1] | {} == {**tipos[1][1], "proyecto": "crm-tareas", "accion": "baja", "huella": "ab12"}
-    assert tipos[2][1] == {"de": "rmd", "a": "urtaza", "motivo": None}
+    assert tipos[2][1] == {"de": "org1", "a": "org2", "motivo": None}
 
 
 def test_uso_diario_despues_de_las_0015_y_una_sola_vez(sus):
     dia = datetime(2026, 11, 25, 10)
     with sus.begin() as c:
-        for modelo, costo, fuente in [("claude-sonnet-4-5", 3_000_000, "rmd"), ("claude-haiku-4-5", 187_500, "rmd"),
-                                      ("claude-sonnet-4-5", 1, "urtaza")]:
+        for modelo, costo, fuente in [("claude-sonnet-4-5", 3_000_000, "org1"), ("claude-haiku-4-5", 187_500, "org1"),
+                                      ("claude-sonnet-4-5", 1, "org2")]:
             c.execute(insert(registro).values(ts=dia, proyecto="crm-api", fuente=fuente, ruta="v1/messages",
                                               modelo=modelo, status=200, lote=False, entrada=1, salida=1, cache_5m=0,
                                               cache_1h=0, cache_lectura=0, busquedas=0, costo_micro=costo,
@@ -144,7 +144,7 @@ def test_uso_diario_despues_de_las_0015_y_una_sola_vez(sus):
     d = datos["2026-11-25crm-api"]
     assert d["peticiones"] == 3 and d["costo_usd"] == "3.1875"
     assert d["por_modelo"][0] == {"modelo": "claude-sonnet-4-5", "peticiones": 2, "costo_usd": "3.0000"}
-    assert d["por_cuenta"] == [{"cuenta": "rmd", "costo_usd": "3.1875"}, {"cuenta": "urtaza", "costo_usd": "0.0000"}]
+    assert d["por_cuenta"] == [{"cuenta": "org1", "costo_usd": "3.1875"}, {"cuenta": "org2", "costo_usd": "0.0000"}]
     assert datos["2026-11-25crm-tareas"]["peticiones"] == 0
 
 
