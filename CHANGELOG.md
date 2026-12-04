@@ -6,6 +6,33 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.4.0] - por publicar
+
+### Agregado
+
+- `GET /v1/saldo`: el crédito gratis de cada organización (libre, vencimiento, días), lo que se perdería al ritmo de gasto de los últimos 7 días y el mes del programa que pregunta (gasto, tope, lo que queda, si está cortado y si es una bolsa para aprovechar crédito). Cualquier llave `pia_`, por las dos puertas; sale de la foto en memoria, sin leer la base. Abierto en `pasarela/puerta.py` y en los ejemplos de Traefik y Caddy. Ver [docs/conectar-programas.md](docs/conectar-programas.md).
+- Cuando Anthropic rechaza por saldo, el log del gestor deja la forma de la petición (modelo, `max_tokens`, claves, tipos de herramienta y betas), nunca su contenido.
+- Librería `sacbe` 0.4.0: `sacbe.estado()` agrega `llave_rechazada`, `ultimo_motivo` y `ultimo_estado`; `sacbe.decidir()` expone la decisión sobre una respuesta de error.
+
+### Cambiado
+
+- Regla de respaldo directo, igual en la librería `sacbe`, en `ops/cliente-python/sitecustomize.py`, en el ejemplo y en la documentación:
+  - `ReadError` y `RemoteProtocolError` ya no pasan a directo: la petición ya había salido y el gestor pudo reenviarla y cobrarse. Siguen el camino del timeout de lectura (el error sube y tres seguidos abren el enfriamiento). Solo pasan a directo `ConnectError`, `ConnectTimeout`, `WriteError` y `WriteTimeout`.
+  - Un error se juzga por su cuerpo y no por su código. Los de Anthropic (su JSON de error, sin prefijo) salen tal cual con cualquier código, también 502, 503 y 504: antes un `504 timeout_error` de Anthropic mandaba al programa 60 s a directo y podía pagarse dos veces. Los del gestor (prefijo `pasarela-ia:`) y los de algo en medio (vacío, HTML, texto o JSON sin esa forma, con cualquier código, como un 500 del gestor roto o un 52x de Cloudflare) pasan a directo.
+  - Si el gestor rechaza la llave `pia_` (401 con prefijo), el programa sigue en directo pero 600 s en lugar de 60, con una línea `ALERTA` en stderr y la cuenta en `estado()`. Así una llave rotada no queda escondida ni junta llaves inválidas que castiguen la IP en la puerta pública.
+- `es_falta_de_saldo` reconoce los mensajes de saldo de Anthropic solo al inicio del mensaje. Antes una palabra suelta como «billing» dejaba que cualquier llave marcara organizaciones como agotadas con un campo de más («billing: Extra inputs are not permitted»).
+- Solo los `POST` que gastan marcan organizaciones como agotadas. Si todas rechazan la misma petición por saldo, no se marca una sin tarjeta que según la foto tiene saldo; si otra la acepta, las anteriores sí se marcan.
+
+### Arreglado
+
+- La proyección de crédito por perderse cuenta la concesión el día en que vence; ese día decía US$0.00.
+- El ejemplo `docs/ejemplos/cliente_con_respaldo.py` aplica la regla también a `messages.stream()`, que hace la petición al entrar al `with`, fuera de `llamar()`.
+- `tests/test_costo.py` ya no caduca: la ruta del panel se prueba con 90 días.
+
+### Seguridad
+
+- Los ids de lotes, archivos y modelos en la ruta solo aceptan `[A-Za-z0-9_-]` (hasta 120). Un `%3F` o `%23` decodificado saltaba la revisión de dueño y httpx lo tomaba como inicio de la consulta, así que un programa podía ver o borrar archivos de otro.
+
 ## [0.3.0] - 2026-11-26
 
 ### Agregado
@@ -46,7 +73,8 @@ Primera versión pública. Copyright 2026 Ariel Urtaza, bajo Apache-2.0.
 - Zona horaria del panel configurable con `PIA_ZONA_HORARIA`.
 - Ejemplos de Traefik, Caddy, cron de conciliación y cliente de Python con respaldo en `docs/ejemplos/`.
 
-[Sin publicar]: https://github.com/zapitz/sacbe/compare/v0.3.0...HEAD
+[Sin publicar]: https://github.com/zapitz/sacbe/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/zapitz/sacbe/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zapitz/sacbe/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/zapitz/sacbe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/zapitz/sacbe/releases/tag/v0.1.0
