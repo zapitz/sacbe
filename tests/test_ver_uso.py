@@ -134,7 +134,7 @@ def test_caddy_marca_la_api_publica_y_solo_abre_su_lista():
     """La API pública solo pasa la lista de puerta.py, siempre con X-Pia-Puerta, y lo demás es 404."""
     sitios = bloques_caddy()
     api = sitios["ia.example.com"]
-    assert "path /anthropic/v1/* /v1/catalogo /v1/uso /salud" in api
+    assert "path /anthropic/v1/* /v1/catalogo /v1/uso /v1/saldo /salud" in api
     assert api.count("header_up X-Pia-Puerta publica") == 1 and "respond 404" in api
     assert sum(x.startswith("reverse_proxy ") for x in api) == 1
     assert set(sitios) == {"ia.example.com", "panel.example.com"}      # el panel interno no se publica aquí

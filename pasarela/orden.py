@@ -76,7 +76,10 @@ def ordenar_por_saldo(clase: str, vivas: Sequence[CuentaViva], agotadas: set[str
     return lista
 
 
-PATRON_SALDO = re.compile(r"credit balance|purchase credits|usage limit|spend limit|billing", re.I)
+# Anclado al inicio del mensaje: Anthropic repite en sus errores nombres de campo y valores que pone el cliente
+# («billing: Extra inputs are not permitted»), así que una palabra suelta dejaría a cualquier llave marcar las cuentas.
+PATRON_SALDO = re.compile(r"\s*(your credit balance is too low|you have reached your specified (workspace )?api usage limit"
+                          r"|your organization has reached its (spend|usage) limit)", re.I)
 
 
 def es_falta_de_saldo(status: int, cuerpo: bytes) -> bool:
@@ -94,4 +97,4 @@ def es_falta_de_saldo(status: int, cuerpo: bytes) -> bool:
         return False
     if err.get("type") == "billing_error":
         return True
-    return bool(PATRON_SALDO.search(str(err.get("message", ""))))
+    return bool(PATRON_SALDO.match(str(err.get("message", ""))))

@@ -72,3 +72,10 @@ def test_vence_estimado():
     """33 días desde la otorgada, sin mirar lo que duró la anterior."""
     assert vence_estimado(D(2026, 10, 31)) == D(2026, 12, 3)          # 33 días
     assert vence_estimado(D(2026, 11, 15)) == D(2026, 12, 18)
+
+
+def test_proyectar_el_dia_antes_de_vencer_pierde_lo_que_queda():
+    """El último día de una concesión todavía cuenta: lo que le queda se pierde, no se reporta como cero."""
+    c = Concesion(3, 100 * M, D(2027, 1, 5), D(2027, 2, 5), True)
+    assert proyectar([c], {3: 40 * M}, 10 * M, D(2027, 2, 5)) == {3: 40 * M}
+    assert proyectar([c], {3: 40 * M}, 10 * M, D(2027, 2, 4)) == {3: 30 * M}

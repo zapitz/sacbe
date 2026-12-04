@@ -56,7 +56,7 @@ def proyectar(concesiones: Sequence[Concesion], restante: Mapping[int, int], rit
               desde: date) -> dict[int, int]:
     """Lo que se perdería de cada concesión si desde `desde` se gasta `ritmo_micro` cada día."""
     vivas = [replace(c, monto_micro=restante[c.id], otorgada=max(c.otorgada, desde))
-             for c in concesiones if c.id in restante and c.vence > desde]
+             for c in concesiones if c.id in restante and c.vence >= desde]
     if not vivas:
         return {}
     fin = max(c.vence for c in vivas)

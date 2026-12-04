@@ -51,6 +51,8 @@ def test_extra_con_todo_marcado_nunca_llega_a_la_pagada(config):
     (400, b'{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"}}', False),
     (429, b'{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the rate limit"}}', False),
     (500, b'{"type":"error","error":{"type":"api_error","message":"billing"}}', False),
+    (400, b'{"type":"error","error":{"type":"invalid_request_error","message":"billing: Extra inputs are not permitted"}}', False),
+    (400, b'{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) `credit balance is too low` for the `anthropic-beta` header."}}', False),
     (400, b"[]", False),
     (400, b"no es json", False),
 ])

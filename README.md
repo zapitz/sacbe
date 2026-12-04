@@ -8,7 +8,7 @@ El código del servidor vive en el paquete de Python `pasarela` y corre en los c
 
 - **Primero se gasta el crédito que vence antes.** Si tienes varias organizaciones con concesiones de crédito que vencen en fechas distintas, el gestor manda cada petición a la que vence antes, mientras le quede saldo. Las organizaciones con tarjeta van al final y solo para los programas de clase `produccion`.
 - **Una llave `pia_` y un tope por programa.** Las llaves reales de Anthropic solo viven en el servidor. Cada programa tiene su llave interna, que se puede rotar o dar de baja sin tocar las demás. A cada programa le puedes poner un tope mensual, que solo avisa o que corta con 429.
-- **Uso por programa.** Cada petición deja modelo, tokens, costo estimado y organización; nunca el contenido. Un programa puede preguntar su propio uso en `GET /v1/uso`.
+- **Uso por programa.** Cada petición deja modelo, tokens, costo estimado y organización; nunca el contenido. Un programa puede preguntar su propio uso en `GET /v1/uso`, y el crédito que está por vencer en `GET /v1/saldo`.
 - **Panel con papeles y costos.** Dueño, finanzas, responsable y lector, detrás de Cloudflare Access, con una página de costos por día y por modelo, programa u organización. Ver [docs/panel.md](docs/panel.md).
 - **Regreso automático a directo.** Si el gestor se cae, tus programas siguen hablando directo con Anthropic con su propia llave y regresan solos al gestor. Ver [docs/conectar-programas.md](docs/conectar-programas.md).
 

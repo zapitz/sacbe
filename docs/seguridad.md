@@ -22,10 +22,11 @@ Lo que Sacbé no protege: el servidor mismo. Quien tenga root en el servidor, o 
 
 Lo que se publica en internet es la API (`ia.example.com`), siempre detrás de un proxy inverso que pone `X-Pia-Puerta: publica`:
 
-- Solo pasan `/anthropic/v1/*`, `/v1/catalogo`, `/v1/uso` y `/salud`. El proxy y la app tienen la misma lista.
+- Solo pasan `/anthropic/v1/*`, `/v1/catalogo`, `/v1/uso`, `/v1/saldo` y `/salud`. El proxy y la app tienen la misma lista.
 - 20 llaves inválidas desde una IP en 10 minutos castigan a esa IP 15 minutos con 429. Solo cuenta el 401 que da el propio gestor, no el de Anthropic.
 - Se quitan `x-pia-fuente` y `anthropic-organization-id` de las respuestas, para no decir qué organizaciones hay detrás.
 - `/salud` solo dice si el gestor está vivo.
+- `/v1/saldo` sí le dice a cualquier llave `pia_` válida los nombres de las organizaciones, su saldo gratis estimado, cuándo vence y si tienen tarjeta. No da llaves, números de tarjeta ni lo pagado. Si eso no debe verlo algún programa, no lo publiques en tu proxy.
 
 Si el proxy no pone la cabecera, la app trata la petición como interna. Por eso la API no publica puertos en `compose.yaml` y la cabecera es obligatoria en los ejemplos de `docs/ejemplos/`.
 

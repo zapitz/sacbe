@@ -33,8 +33,40 @@ Cualquier otra ruta responde 404 con el prefijo `pasarela-ia:`.
 Además, fuera de `/anthropic`, con la misma llave:
 
 - `GET /v1/uso`: uso del mes (UTC) del programa dueño de la llave: peticiones, costo estimado en dólares, su última petición y la organización que le tocaría ahora. Con `?proyectos=todos` agrega los programas que la tabla `lectura` le deja ver (`ops/pia lectura ...`).
+- `GET /v1/saldo`: el crédito gratis de cada organización y lo que se perdería si no se usa, más el mes del programa dueño de la llave. Cualquier llave `pia_` lo ve, por las dos puertas. Sale de la última foto que el gestor tiene en memoria (se recalcula cada `PIA_ORDEN_S`, 60 s por defecto): no lee la base. Ver solo informa; para gastar de más hace falta una bolsa (abajo).
 - `GET /v1/catalogo`: los modelos con precio y los alias, para armar menús.
 - `GET /salud`: si el gestor está vivo. Por la puerta pública solo dice `{"ok": true}`.
+
+Respuesta de `GET /v1/saldo` (los montos van en dólares, como texto con 4 decimales):
+
+```json
+{
+  "ts": "2027-01-12T17:59:00Z",
+  "cuentas": [
+    {"cuenta": "org1", "con_tarjeta": false, "libre_usd": "100.0000", "vence": "2027-01-20", "dias": 8,
+     "se_pierden_usd": "60.0000", "ritmo_diario_usd": "4.0000", "cuadrado": "2027-01-12T13:00:00Z"},
+    {"cuenta": "org2", "con_tarjeta": true, "libre_usd": "0.0000", "vence": null, "dias": null,
+     "se_pierden_usd": null, "ritmo_diario_usd": "0.0000", "cuadrado": null}
+  ],
+  "en_riesgo_usd": "60.0000",
+  "proximo_vencimiento": "2027-01-20",
+  "programa": {"proyecto": "crm", "clase": "produccion", "mes": "2027-01", "gasto_mes_usd": "2.5000",
+               "tope_usd": "100.0000", "modo_tope": "corte", "queda_usd": "97.5000", "cortado": false,
+               "bolsa_para_aprovechar": false},
+  "como_aprovechar": "Para gastar de más y aprovechar crédito que vence, propón el trabajo al dueño del gestor: ..."
+}
+```
+
+| Campo | Qué es |
+|---|---|
+| `cuentas[].libre_usd` | Saldo gratis estimado de las concesiones vigentes de esa organización. |
+| `cuentas[].vence`, `dias` | Vencimiento de la concesión vigente con saldo que vence antes, y los días que faltan. |
+| `cuentas[].se_pierden_usd` | Lo que vencería sin usarse al ritmo de gasto de los últimos 7 días (`ritmo_diario_usd`). `null` si la organización nunca se ha cuadrado con Anthropic. |
+| `cuentas[].cuadrado` | Hora (UTC) de la última conciliación con el reporte de costos de Anthropic; `null` si nunca. |
+| `en_riesgo_usd`, `proximo_vencimiento` | La suma de `se_pierden_usd` y el vencimiento más cercano de una organización con saldo. |
+| `programa` | El mes (UTC) del programa que pregunta: gasto, tope, `modo_tope` (`aviso` o `corte`), lo que le queda, si ya está cortado, y `bolsa_para_aprovechar` (es de clase `extra` con tope en corte). |
+
+De las tarjetas solo dice si una organización tiene. Si hay crédito por perderse y un programa quiere gastarlo, el camino es una **bolsa**: el dueño del gestor da de alta un programa de clase `extra` con un tope en modo corte (`ops/pia alta ... --clase extra` y `ops/pia tope ...`). Un `extra` nunca llega a una organización con tarjeta y el tope lo corta en seco, así que lo más que puede gastar es lo aprobado.
 
 Lotes y archivos se quedan en la organización donde se crearon: el gestor recuerda dónde nació cada uno y manda ahí las peticiones que lo usan. Una petición que mezcla archivos de dos organizaciones responde 400. Las listas de archivos y de lotes juntan los de todas las organizaciones, solo del programa que pregunta.
 
@@ -61,6 +93,10 @@ Tienen la misma forma que los de Anthropic y el `error.message` siempre empieza 
 | 503 | `api_error` | El gestor todavía no carga proyectos o modelos, la base no contesta, o todas las conexiones hacia Anthropic están ocupadas. |
 
 Hay una excepción: el 402 `billing_error` con el mensaje `Este proyecto no puede gastar en la cuenta pagada.` no lleva el prefijo. Sale cuando un programa `extra` usa un lote o archivo que nació en una organización con tarjeta. Como no lleva prefijo, el cliente no pasa a directo y no gasta por su cuenta lo que el gestor le negó.
+
+Cuando Anthropic contesta que una organización no tiene saldo (`billing_error`, o un mensaje que empieza con `Your credit balance is too low`, `You have reached your specified API usage limit` o `Your organization has reached its spend limit`), el gestor prueba la siguiente organización de la lista. Si otra la acepta, las que la rechazaron quedan marcadas como agotadas. Si todas rechazan la misma petición, el error de Anthropic sale tal cual y solo se marcan las que según la última foto ya no tenían saldo (o tienen tarjeta): si la foto dice que tienen, el problema es esa petición y no la organización, y marcarlas dejaría a todos los programas en 402. Solo los `POST` que gastan (`/v1/messages` y `/v1/messages/batches`) marcan organizaciones. En el log del gestor queda una línea con la forma de la petición rechazada (modelo, `max_tokens`, claves, tipos de herramienta y betas), nunca su contenido.
+
+Los ids de lotes, archivos y modelos en la ruta solo pueden llevar letras, números, `_` y `-` (hasta 120). Cualquier otra cosa, como un `%3F` o un `%23`, responde 404.
 
 Todo lo que contesta Anthropic sale tal cual, con su código y su cuerpo. Por la red interna las respuestas llevan `x-pia-fuente` con la organización que se usó; por la puerta pública esa cabecera y `anthropic-organization-id` se quitan.
 
@@ -271,10 +307,11 @@ const gestor = new Anthropic({
 const directo = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 ```
 
-Uso del mes:
+Uso y saldo del mes:
 
 ```sh
 curl -H "x-api-key: $PASARELA_IA_LLAVE" https://ia.example.com/v1/uso
+curl -H "x-api-key: $PASARELA_IA_LLAVE" https://ia.example.com/v1/saldo
 ```
 
 ## El caché del prompt

@@ -74,7 +74,7 @@ def test_ruta_del_panel(motor, falso):
     falso.respuestas["*"] = lambda req: httpx.Response(200, json=SALUD)
     poner(motor, 0, "crm", "org2", "claude-sonnet-4-5", 2_000_000)
     with TestClient(app_panel(motor, falso)) as c:
-        r = c.get("/panel/costo?dias=7&agrupar=cuenta")
+        r = c.get("/panel/costo?dias=90&agrupar=cuenta")   # T es fijo: con 7 días la prueba caducaba sola
         assert '/panel/costo' in c.get("/panel").text
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     assert "Costos" in r.text and "org2" in r.text

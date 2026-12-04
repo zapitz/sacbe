@@ -155,7 +155,35 @@ def test_aviso_de_agotada_con_tarjeta_dice_que_produccion_la_reintenta(cliente, 
     hoy = f"{ahora():%Y-%m-%d}"
     assert "Producción la reintenta al final; extra nunca la usa." in textos[f"agotada:org2:{hoy}"]
     assert "siguiente cuenta" not in textos[f"agotada:org2:{hoy}"]
-    assert "Se sigue con la siguiente cuenta con saldo." in textos[f"agotada:org1:{hoy}"]
+    assert "Se sigue con la siguiente cuenta con saldo." in textos[f"agotada:org1:{hoy}"]   # la foto no le daba saldo
+
+
+def test_rechazo_de_todas_con_saldo_en_la_foto_no_deja_a_nadie_sin_servicio(cliente, llaves, falso):
+    """Una petición rechazada por «credit balance» en las dos cuentas no debe marcar ninguna gratis con saldo:
+    el problema es la petición, y marcarlas dejaría a todos los programas en 402."""
+    estado = cliente.app.state.pia
+    t = ahora()
+    hoy = t.replace(hour=0, minute=0, second=0, microsecond=0)
+    with estado.motor.begin() as c:
+        for nombre in ("org1", "org2"):
+            c.execute(insert(cuenta).values(nombre=nombre, correo_plan=f"{nombre}@ejemplo.mx", tiene_tarjeta=False,
+                                            activa=True, creada=t))
+            c.execute(insert(concesion).values(cuenta=nombre, monto_micro=150 * M, otorgada=hoy - timedelta(days=3),
+                                               vence=hoy + timedelta(days=20), origen="consola", confirmada=True,
+                                               creada=t))
+    assert estado.bolsa.recalcular(estado.catalogo.agotadas())
+    falso.respuestas["*"] = responde(400, SALDO)
+    assert post(cliente, llaves["extra"]).status_code == 400
+    assert "org1" not in estado.catalogo.agotadas()
+    falso.respuestas["*"] = responde(200, OK)
+    assert post(cliente, llaves["extra"]).status_code == 200
+
+
+def test_count_tokens_rechazado_no_marca(cliente, llaves, falso):
+    falso.respuestas["sk-falsa-org1"] = responde(400, SALDO)
+    falso.respuestas["sk-falsa-org2"] = responde(200, {"input_tokens": 3})
+    r = post(cliente, llaves["prod"], ruta="/anthropic/v1/messages/count_tokens")
+    assert r.status_code == 200 and cliente.app.state.pia.catalogo.agotadas() == set()
 
 
 def test_marcar_agotada_dos_veces_el_mismo_dia(cliente):

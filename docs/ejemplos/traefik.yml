@@ -3,7 +3,7 @@
 # que ya tenga tu Traefik. Traefik debe compartir una red de Docker con pasarela-ia-api y pasarela-ia-sacbe.
 #
 # API pública (ia.example.com):
-#   - Solo deja pasar /anthropic/v1/*, /v1/catalogo, /v1/uso y /salud. La app repite la misma lista
+#   - Solo deja pasar /anthropic/v1/*, /v1/catalogo, /v1/uso, /v1/saldo y /salud. La app repite la misma lista
 #     (pasarela/puerta.py), así que un error aquí no abre nada más.
 #   - X-Pia-Puerta: publica es obligatoria. Pisa la que mande el cliente y con ella la app aplica las reglas
 #     públicas: castigo por llaves inválidas y sin cabeceras internas (x-pia-fuente, anthropic-organization-id).
@@ -26,7 +26,7 @@ http:
         permanent: true
   routers:
     pasarela-ia:
-      rule: "Host(`ia.example.com`) && (PathPrefix(`/anthropic/v1/`) || Path(`/v1/catalogo`) || Path(`/v1/uso`) || Path(`/salud`))"
+      rule: "Host(`ia.example.com`) && (PathPrefix(`/anthropic/v1/`) || Path(`/v1/catalogo`) || Path(`/v1/uso`) || Path(`/v1/saldo`) || Path(`/salud`))"
       entryPoints: [https]
       middlewares: [pasarela-ia-puerta]
       service: pasarela-ia

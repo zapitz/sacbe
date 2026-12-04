@@ -6,7 +6,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import anyio
@@ -19,7 +19,7 @@ from .almacen import (guardar_objeto, guardar_objetos, guardar_registro, marcar_
                       objetos_entre, pagina_de_objetos, registrar_costo_de_lote, uso_de, usos_de)
 from .llaves import llave_de_peticion
 from .modelos import AliasInvalido, reescribir
-from .orden import Candidata, SinCredito, es_falta_de_saldo
+from .orden import UMBRAL_MICRO, Candidata, SinCredito, es_falta_de_saldo
 from .precios import avisar_sin_precio, costo_micro, tokens
 from .tiempo import ahora
 from .uso import LectorJSONL, LectorSSE, mensaje_de_json
@@ -28,10 +28,13 @@ QUITAR_PETICION = {"host", "content-length", "x-api-key", "authorization", "conn
                    "accept-encoding", "transfer-encoding", "te", "upgrade", "proxy-authorization",
                    "x-real-ip", "forwarded", "via"}       # las x-pia-* y las x-forwarded-* se quitan por prefijo
 QUITAR_RESPUESTA = {"content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"}
-RUTAS = re.compile(r"^v1/(messages|messages/count_tokens|models|models/[^/]+"
-                   r"|messages/batches|messages/batches/[^/]+|messages/batches/[^/]+/(results|cancel)"
-                   r"|files|files/[^/]+|files/[^/]+/content)$")
-CON_ID = re.compile(r"^v1/(messages/batches|files)/([^/]+)")
+# Los ids con la forma de ID_FORMA: un %3F o %23 decodificado («file_B?») saltaba la revisión de dueño y httpx
+# lo tomaba como inicio de la consulta, así que un proyecto podía ver o borrar archivos de otro.
+_ID = r"[A-Za-z0-9_-]{1,120}"
+RUTAS = re.compile(rf"^v1/(messages|messages/count_tokens|models|models/{_ID}"
+                   rf"|messages/batches|messages/batches/{_ID}|messages/batches/{_ID}/(results|cancel)"
+                   rf"|files|files/{_ID}|files/{_ID}/content)$")
+CON_ID = re.compile(rf"^v1/(messages/batches|files)/({_ID})")
 USAN_ARCHIVOS = {"v1/messages", "v1/messages/count_tokens", "v1/messages/batches"}
 PARAMS_LOTES = {"limit", "after_id", "before_id", "beta"}   # beta: lo mandan client.beta.* de los SDK viejos
 TOPE_PAGINA_LOTES = 20                               # cada lote se le pregunta a Anthropic por separado
@@ -138,6 +141,20 @@ def motivo(datos: bytes) -> str:
         return str(json.loads(datos)["error"]["message"])
     except (ValueError, KeyError, TypeError):
         return datos[:200].decode("utf-8", "replace")
+
+
+def forma_de_peticion(cuerpo: bytes, beta: str | None) -> str:
+    """Una línea para el log cuando Anthropic rechaza por saldo: la forma de la petición, nunca su contenido."""
+    try:
+        d = json.loads(cuerpo)
+    except ValueError:
+        return f"bytes={len(cuerpo)} json=no"
+    if not isinstance(d, dict):
+        return f"bytes={len(cuerpo)} json={type(d).__name__}"
+    herramientas = sorted({str(t.get("type") or "custom") for t in d.get("tools") or [] if isinstance(t, dict)})
+    return (f"bytes={len(cuerpo)} modelo={d.get('model')} max_tokens={d.get('max_tokens')} stream={d.get('stream')} "
+            f"speed={d.get('speed')} service_tier={d.get('service_tier')} claves={','.join(sorted(d))} "
+            f"herramientas={','.join(herramientas)} beta={beta or ''}")
 
 
 def _primero(valor: str | None) -> str | None:
@@ -371,6 +388,64 @@ async def ver_uso(request: Request):
     return JSONResponse(cuerpo, headers={"cache-control": "no-store"})
 
 
+def _m(micro: int) -> str:
+    return f"{micro / 1e6:.4f}"
+
+
+AVISO_SALDO = ("Para gastar de más y aprovechar crédito que vence, propón el trabajo al dueño del gestor: "
+               "si lo aprueba, te da una bolsa (un proyecto extra con tope en corte). Sin bolsa, no gastes de más.")
+
+
+def saldo_json(foto, proyecto, t: datetime) -> dict:
+    """El resumen de GET /v1/saldo, de la foto en memoria: crédito gratis por cuenta, cuánto se pierde al ritmo de los
+    últimos 7 días y el mes del programa que pregunta. Nunca dice nada de tarjetas más que si una cuenta tiene."""
+    hoy = t.date()
+    cuentas = []
+    riesgo = 0
+    for v in foto.vivas:
+        vig = [e for e in foto.concesiones if e.cuenta == v.nombre and e.cuenta_en_saldo
+               and e.otorgada <= hoy < e.vence]
+        perdida = sum(e.perdida_micro for e in vig) if v.nombre not in foto.sin_datos else None
+        ritmo = max((e.ritmo_micro or 0 for e in vig), default=0)
+        riesgo += perdida or 0
+        cuentas.append({"cuenta": v.nombre, "con_tarjeta": v.tarjeta, "libre_usd": _m(v.libre_micro),
+                        "vence": f"{v.vence:%Y-%m-%d}" if v.vence else None,
+                        "dias": (v.vence - hoy).days if v.vence else None,
+                        "se_pierden_usd": None if perdida is None else _m(perdida),
+                        "ritmo_diario_usd": _m(ritmo),
+                        "cuadrado": f"{foto.conciliada[v.nombre]:%Y-%m-%dT%H:%M:%SZ}"
+                        if v.nombre in foto.conciliada else None})
+    gasto = foto.gasto_mes.get(proyecto.nombre, 0)
+    tope = foto.topes.get(proyecto.nombre)
+    programa = {"proyecto": proyecto.nombre, "clase": proyecto.clase, "mes": f"{t:%Y-%m}",
+                "gasto_mes_usd": _m(gasto), "tope_usd": _m(tope[0]) if tope else None,
+                "modo_tope": tope[1] if tope else None,
+                "queda_usd": _m(max(0, tope[0] - gasto)) if tope else None,
+                "cortado": proyecto.nombre in foto.cortados,
+                "bolsa_para_aprovechar": proyecto.clase == "extra" and tope is not None and tope[1] == "corte"}
+    vencen = [c["vence"] for c, v in zip(cuentas, foto.vivas) if c["vence"] and v.libre_micro > 0]
+    return {"ts": f"{foto.ts:%Y-%m-%dT%H:%M:%SZ}", "cuentas": cuentas,
+            "en_riesgo_usd": _m(riesgo), "proximo_vencimiento": min(vencen, default=None),
+            "programa": programa, "como_aprovechar": AVISO_SALDO}
+
+
+@router.get("/v1/saldo")
+async def ver_saldo(request: Request):
+    """Crédito de las cuentas y lo que se pierde si no se usa, más el mes del programa (gasto, tope, si tiene bolsa
+    para aprovechar). Cualquier llave de programa, por las dos puertas. Sale de la foto en memoria: no lee la base."""
+    estado = request.app.state.pia
+    if not estado.catalogo.cargado:
+        return error(503, "api_error", "todavía no cargo los proyectos; reintenta")
+    llave = llave_de_peticion(request.headers)
+    proyecto = estado.catalogo.proyecto_por_llave(llave) if llave else None
+    if proyecto is None:
+        return error(401, "authentication_error", "llave interna inválida")
+    foto = estado.bolsa.foto
+    if foto is None:
+        return error(503, "api_error", "todavía no calculo los saldos; reintenta")
+    return JSONResponse(saldo_json(foto, proyecto, ahora()), headers={"cache-control": "no-store"})
+
+
 @router.api_route("/anthropic/{ruta:path}", methods=["GET", "POST", "DELETE"])
 async def pasar(ruta: str, request: Request):
     estado = request.app.state.pia
@@ -449,6 +524,7 @@ async def atender(request: Request, estado, proyecto, ruta: str):
 async def reenviar(request: Request, ruta: str, cuerpo: bytes, proyecto: str, candidatas: list[Candidata]):
     estado = request.app.state.pia
     t0 = time.monotonic()
+    rechazos: list[tuple[Candidata, str]] = []      # rechazos por saldo de esta petición, en POST que gastan
     for intento, cand in enumerate(candidatas):
         ctx = Contexto(proyecto, cand.fuente, ruta, t0, intento)
         salida = estado.cliente.build_request(
@@ -469,18 +545,41 @@ async def reenviar(request: Request, ruta: str, cuerpo: bytes, proyecto: str, ca
             finally:
                 await resp.aclose()
             if es_falta_de_saldo(resp.status_code, datos):
-                await en_base(estado.hilos_lectura, estado.catalogo.marcar_agotada, cand.fuente, motivo(datos),
-                               cand.tipo)
+                print(f"pasarela: {cand.fuente} rechazó por saldo ({resp.status_code}, {resp.headers.get('request-id')}) "
+                      f"proyecto={proyecto} {forma_de_peticion(cuerpo, request.headers.get('anthropic-beta'))}",
+                      file=sys.stderr)
+                if request.method == "POST" and ruta in GASTAN:
+                    rechazos.append((cand, motivo(datos)))
                 if intento + 1 < len(candidatas):
                     continue
+                # Todas rechazaron esta petición. Se marcan solo las que la foto ya creía sin saldo: si la foto dice que
+                # tienen, el problema es la petición, y marcarlas dejaría a todos los programas en 402.
+                await marcar_rechazos(estado, rechazos, solo_sin_saldo=True)
             fondo = None
             if ruta in REGISTRAR:                      # la fila se escribe ya enviada la respuesta
                 fila = fila_de_uso(ctx, resp.status_code, resp.headers.get("request-id"), None, {})
                 fondo = BackgroundTask(en_fondo, estado, escribir_fila, fila)
             return Response(datos, status_code=resp.status_code, headers=cabeceras_regreso(resp, cand.fuente),
                             background=fondo)
+        if rechazos:                                    # otra cuenta sí la aceptó: las anteriores no tienen saldo
+            await marcar_rechazos(estado, rechazos, solo_sin_saldo=False)
         return await exito(request, estado, ctx, resp)
     return error(502, "api_error", "sin fuentes")     # no se llega: ordenar() nunca regresa vacío
+
+
+async def marcar_rechazos(estado, rechazos: list[tuple[Candidata, str]], solo_sin_saldo: bool) -> None:
+    """Marca agotadas las cuentas que rechazaron por saldo. Con solo_sin_saldo, salta las que según la última foto
+    tienen más de UMBRAL_MICRO libre: ahí el rechazo fue de la petición, no de la cuenta. Una con tarjeta sí se marca
+    (producción la reintenta al final)."""
+    foto = estado.bolsa.foto
+    libres = {c.nombre: (c.libre_micro, c.tarjeta) for c in foto.vivas} if foto else {}
+    for cand, por_que in rechazos:
+        libre, tarjeta = libres.get(cand.fuente, (0, False))
+        if solo_sin_saldo and not tarjeta and libre > UMBRAL_MICRO:
+            print(f"pasarela: no marco {cand.fuente}: la foto le da saldo, el rechazo fue de esta petición",
+                  file=sys.stderr)
+            continue
+        await en_base(estado.hilos_lectura, estado.catalogo.marcar_agotada, cand.fuente, por_que, cand.tipo)
 
 
 async def exito(request: Request, estado, ctx: Contexto, resp: httpx.Response):

@@ -256,3 +256,12 @@ def test_salud(cliente):
     r = cliente.get("/salud")
     assert r.status_code == 200
     assert r.json() == {"ok": True, "base": True, "proyectos": 2, "agotadas": [], "fallas_registro": 0}
+
+
+def test_id_con_signo_de_consulta_no_pasa(cliente, llaves, falso):
+    """%3F o %23 decodificados saltaban la revisión de dueño y httpx los tomaba como inicio de la consulta."""
+    for ruta in ("/anthropic/v1/files/file_B%3F", "/anthropic/v1/files/file_B%23", "/anthropic/v1/files/%3F",
+                 "/anthropic/v1/messages/batches/msgbatch_1%3F/results"):
+        assert cliente.delete(ruta, headers=prod(llaves)).status_code in (404, 405), ruta
+        assert cliente.get(ruta, headers=prod(llaves)).status_code == 404, ruta
+    assert falso.recibidas == []

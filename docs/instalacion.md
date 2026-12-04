@@ -115,7 +115,7 @@ El contenedor verifica el JWT en cada petición (firma RS256, `aud`, `iss` y `ex
 Para la API pública (`ia.example.com`) hay dos reglas que no son opcionales:
 
 - El proxy debe poner `X-Pia-Puerta: publica` en cada petición y pisar la que mande el cliente. Sin esa cabecera la app trata la petición como interna: no castiga llaves inválidas y deja salir las cabeceras `x-pia-fuente` y `anthropic-organization-id`.
-- Solo deben pasar `/anthropic/v1/*`, `/v1/catalogo`, `/v1/uso` y `/salud`.
+- Solo deben pasar `/anthropic/v1/*`, `/v1/catalogo`, `/v1/uso`, `/v1/saldo` y `/salud`.
 
 La app toma la IP del cliente del último valor de `X-Forwarded-For`. Si pones Cloudflare con proxy delante de `ia.example.com`, ese valor es una IP de Cloudflare; en ese caso configura tu proxy para que reescriba `X-Forwarded-For` con `CF-Connecting-IP`, o deja `ia.example.com` sin proxy de Cloudflare.
 

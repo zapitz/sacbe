@@ -2,9 +2,9 @@
 El proxy inverso pone X-Pia-Puerta: publica (pisa la que mande el cliente). La IP del cliente es el último valor
 de X-Forwarded-For, que agrega el proxy; si no viene, X-Real-Ip. Sin X-Pia-Puerta la petición viene de la red
 interna y pasa sin tocar.
-Por la puerta: solo /anthropic/v1/*, /v1/catalogo, /v1/uso y /salud (que solo dice ok); 20 llaves inválidas desde una IP
-en 10 minutos castigan a esa IP 15 minutos con 429. Solo cuenta el 401 que da la propia pasarela (llave pia_
-ausente o inválida): ese sale sin x-pia-fuente. Todo lo que contesta Anthropic sale con x-pia-fuente
+Por la puerta: solo /anthropic/v1/*, /v1/catalogo, /v1/uso, /v1/saldo y /salud (que solo dice ok); 20 llaves
+inválidas desde una IP en 10 minutos castigan a esa IP 15 minutos con 429. Solo cuenta el 401 que da la propia
+pasarela (llave pia_ ausente o inválida): ese sale sin x-pia-fuente. Todo lo que contesta Anthropic sale con x-pia-fuente
 (proxy.cabeceras_regreso), así que su 401 nunca castiga. La decisión se toma con las cabeceras originales
 y solo después, por esta puerta, se quitan x-pia-fuente y anthropic-organization-id de lo que ve el cliente; por la
 puerta interna siguen saliendo."""
@@ -15,7 +15,7 @@ from starlette.datastructures import Headers
 
 OCULTAS = {b"x-pia-fuente", b"anthropic-organization-id"}      # no salen por la puerta pública
 ABIERTAS = ("/anthropic/v1/",)
-EXACTAS = {"/v1/catalogo", "/v1/uso"}   # catálogo de modelos y uso propio del mes (proxy.ver_catalogo, ver_uso)
+EXACTAS = {"/v1/catalogo", "/v1/uso", "/v1/saldo"}   # catálogo, uso propio del mes y saldo (proxy.ver_*)
 FALLAS_MAX = 20
 VENTANA_S = 600
 CASTIGO_S = 900

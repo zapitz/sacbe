@@ -6,13 +6,13 @@
 	admin off
 }
 
-# API pública. Solo pasan /anthropic/v1/*, /v1/catalogo, /v1/uso y /salud; lo demás es 404.
+# API pública. Solo pasan /anthropic/v1/*, /v1/catalogo, /v1/uso, /v1/saldo y /salud; lo demás es 404.
 # header_up X-Pia-Puerta publica es obligatoria: pisa la que mande el cliente y hace que la app aplique las reglas
 # públicas (castigo por llaves inválidas, sin cabeceras internas). Sin ella la app cree que la petición es interna.
 ia.example.com {
 	header -Server
 	@abiertas {
-		path /anthropic/v1/* /v1/catalogo /v1/uso /salud
+		path /anthropic/v1/* /v1/catalogo /v1/uso /v1/saldo /salud
 	}
 	handle @abiertas {
 		reverse_proxy pasarela-ia-api:8080 {
