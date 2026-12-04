@@ -137,7 +137,7 @@ def test_llave_pia_rechazada_pasa_a_directo_con_enfriamiento_largo(capsys):
 @pytest.mark.parametrize("status,tipo,clase", [
     (504, "timeout_error", anthropic.InternalServerError),
     (503, "api_error", anthropic.InternalServerError),
-    (529, "overloaded_error", anthropic.InternalServerError),
+    (529, "overloaded_error", anthropic.APIStatusError),   # la clase exacta del 529 cambia entre versiones del SDK
     (401, "authentication_error", anthropic.AuthenticationError),
 ])
 def test_un_error_de_anthropic_con_cualquier_codigo_no_pasa_a_directo(status, tipo, clase):

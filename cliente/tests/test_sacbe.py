@@ -136,7 +136,7 @@ def test_regresa_directo_con_la_llave_de_anthropic_y_se_queda(gestor):
     (503, "api_error", anthropic.InternalServerError),
     (502, "api_error", anthropic.InternalServerError),
     (500, "api_error", anthropic.InternalServerError),
-    (529, "overloaded_error", anthropic.InternalServerError),
+    (529, "overloaded_error", anthropic.APIStatusError),   # la clase exacta del 529 cambia entre versiones del SDK
     (401, "authentication_error", anthropic.AuthenticationError),
     (400, "invalid_request_error", anthropic.BadRequestError),
 ])
