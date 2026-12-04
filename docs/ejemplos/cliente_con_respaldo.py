@@ -7,8 +7,8 @@ directo a api.anthropic.com, con la llave de Anthropic del programa. La regla es
     error que no viene de Anthropic: uno propio, cuyo error.message empieza con «pasarela-ia:», o uno de algo en
     medio (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic). Después del cambio, se queda
     ENFRIAMIENTO_S en directo; ENFRIAMIENTO_LLAVE_S si el gestor rechazó la llave pia_ (401 con prefijo).
-  - Si la petición ya salió y la respuesta no llega (timeout de lectura o conexión cortada), nunca se repite: pudo
-    llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
+  - Si la petición ya salió y la respuesta no llega (timeout de lectura, conexión cortada o el 524 de Cloudflare),
+    nunca se repite: pudo llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
   - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
   - El cliente del gestor tiene max_retries=0 y 3 s para conectar.
 
@@ -32,6 +32,7 @@ TIMEOUTS_SEGUIDOS = 3
 CONEXION_S = 3.0
 # Fallas en las que la petición no llegó entera al gestor: se puede mandar directo sin pagar dos veces.
 NO_SALIO = frozenset({"ConnectError", "ConnectTimeout", "WriteError", "WriteTimeout"})
+TIMEOUT_EN_MEDIO = frozenset({524})   # Cloudflare: llegó al gestor y no hubo respuesta en 100 s
 DIRECTO = "https://api.anthropic.com"
 
 
@@ -80,6 +81,13 @@ class ClienteConRespaldo:
             self._timeouts = 0
             self._hasta = self._reloj() + enfriamiento
 
+    def _sin_respuesta(self) -> None:
+        with self._candado:
+            self._timeouts += 1
+            abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
+        if abrir:
+            self._regresar()
+
     def llamar(self, fn):
         """`fn` recibe un cliente de Anthropic y hace la llamada, por ejemplo lambda c: c.messages.create(...)."""
         if self.en_directo():
@@ -92,6 +100,9 @@ class ClienteConRespaldo:
                 with self._candado:
                     self._timeouts = 0
                 raise                             # error de Anthropic: tal cual
+            if detalle is None and e.status_code in TIMEOUT_EN_MEDIO:
+                self._sin_respuesta()
+                raise                             # llegó al gestor y no hubo respuesta: no se repite
             if detalle is not None and e.status_code == 401:
                 print("ALERTA: el gestor rechazó la llave pia_; las peticiones salen directo", file=sys.stderr)
                 self._regresar(ENFRIAMIENTO_LLAVE_S)
@@ -102,11 +113,7 @@ class ClienteConRespaldo:
             if type(e.__cause__).__name__ in NO_SALIO:
                 self._regresar()
                 return _abrir(fn(self.directo))
-            with self._candado:                   # ya salió y no hubo respuesta: no se repite
-                self._timeouts += 1
-                abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
-            if abrir:
-                self._regresar()
+            self._sin_respuesta()                 # ya salió y no hubo respuesta: no se repite
             raise
         with self._candado:
             self._timeouts = 0

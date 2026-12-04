@@ -13,8 +13,8 @@ programa:
     propio (error.message empieza con «pasarela-ia:») o uno de algo en medio (vacío, HTML, texto o JSON sin la
     forma de error de Anthropic). Luego 60 s directo; 600 s y una ALERTA si el gestor rechazó la llave (401).
   - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
-  - Si la petición ya salió y no hay respuesta (ReadTimeout, ReadError, RemoteProtocolError) NO se repite en
-    directo (pagaría dos veces); 3 seguidos abren el enfriamiento.
+  - Si la petición ya salió y no hay respuesta (ReadTimeout, ReadError, RemoteProtocolError, o el 524 de
+    Cloudflare) NO se repite en directo (pagaría dos veces); 3 seguidos abren el enfriamiento.
 Para quitarla: borrar PYTHONPATH y el montaje del compose y recrear el contenedor.
 """
 
@@ -34,6 +34,7 @@ CONEXION_S = 3.0
 ENFRIAMIENTO_S = 60.0
 ENFRIAMIENTO_LLAVE_S = 600.0
 TIMEOUTS_SEGUIDOS = 3
+TIMEOUT_EN_MEDIO = frozenset({524})   # Cloudflare: la petición llegó al gestor y no hubo respuesta en 100 s
 
 _estado = {"hasta": 0.0, "timeouts": 0, "enrutadas": 0, "regresos": 0, "llave_rechazada": 0}
 _candado = threading.Lock()
@@ -81,7 +82,10 @@ def _decidir(estado_http, contenido):
     """True si la respuesta de error se devuelve tal cual (es de Anthropic); False si se repite en directo."""
     e = _error(contenido)
     if e is not None and not e["message"].startswith(PREFIJO):
-        _estado["enrutadas"] += 1
+        _bien()
+        return True
+    if e is None and estado_http in TIMEOUT_EN_MEDIO:
+        _sin_respuesta()
         return True
     if e is not None and estado_http == 401:
         with _candado:
@@ -91,6 +95,13 @@ def _decidir(estado_http, contenido):
     else:
         _regresar("error_propio_gestor" if e is not None else "gestor_caido", estado_http)
     return False
+
+
+def _bien():
+    """Una respuesta que llegó (buena o error de Anthropic): reinicia la cuenta de cortes seguidos."""
+    with _candado:
+        _estado["timeouts"] = 0
+        _estado["enrutadas"] += 1
 
 
 def _sin_respuesta():
@@ -149,9 +160,8 @@ def _instalar(httpx):
         except sin_respuesta:
             _sin_respuesta()
             raise
-        _estado["timeouts"] = 0
         if resp.status_code < 400:
-            _estado["enrutadas"] += 1
+            _bien()
             return resp
         contenido = None
         try:
@@ -177,9 +187,8 @@ def _instalar(httpx):
         except sin_respuesta:
             _sin_respuesta()
             raise
-        _estado["timeouts"] = 0
         if resp.status_code < 400:
-            _estado["enrutadas"] += 1
+            _bien()
             return resp
         contenido = None
         try:

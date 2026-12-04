@@ -9,9 +9,10 @@ api.anthropic.com; todo lo demás pasa sin tocar. La regla es la de docs/conecta
      HTML, texto o JSON sin la forma de error de Anthropic, como el 502 de un proxy con el gestor caído).
   2. Después del cambio se queda ENFRIAMIENTO_S en directo. Si el gestor rechazó la llave pia_ (401 con prefijo),
      se queda ENFRIAMIENTO_LLAVE_S y lo anota como ALERTA: es un error de configuración que no se arregla solo.
-  3. Si la petición ya salió hacia el gestor y la respuesta no llega (ReadTimeout, ReadError, RemoteProtocolError)
-     no se repite en directo: el gestor pudo reenviarla a Anthropic y cobrarse. El error sube al programa y tres
-     seguidos abren el enfriamiento. Los reintentos propios del SDK (max_retries) deciden si se repite.
+  3. Si la petición ya salió hacia el gestor y la respuesta no llega (ReadTimeout, ReadError, RemoteProtocolError,
+     o el 524 de Cloudflare: llegó al gestor y no contestó a tiempo) no se repite en directo: el gestor pudo
+     reenviarla a Anthropic y cobrarse. El error sube al programa y tres seguidos abren el enfriamiento. Los
+     reintentos propios del SDK (max_retries) deciden si se repite.
   4. Los errores que vienen de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
   5. La conexión al gestor tiene CONEXION_S para conectar.
 """
@@ -34,6 +35,8 @@ QUITAR_RESPUESTA = (b"content-encoding", b"content-length", b"transfer-encoding"
 DIRECTO = "directo"          # falla del gestor o de algo en medio: la petición se repite en directo
 LLAVE = "llave"              # el gestor no reconoce la llave pia_: directo, pero con alerta y enfriamiento largo
 TAL_CUAL = "tal_cual"        # error de Anthropic: se devuelve sin tocar
+SIN_RESPUESTA = "sin_respuesta"   # algo en medio dice que la petición llegó y no hubo respuesta: tal cual, como un timeout
+TIMEOUT_EN_MEDIO = frozenset({524})   # Cloudflare: llegó al gestor y el gestor no contestó en 100 s
 
 
 class Estado:
@@ -121,12 +124,13 @@ def error_de(contenido: bytes | None) -> dict | None:
 
 
 def decidir(estado_http: int, contenido: bytes | None) -> str:
-    """Qué hacer con una respuesta de error (>= 400) del gestor: DIRECTO, LLAVE o TAL_CUAL.
+    """Qué hacer con una respuesta de error (>= 400) del gestor: DIRECTO, LLAVE, TAL_CUAL o SIN_RESPUESTA.
     Solo lo que contesta Anthropic sale tal cual: el gestor lo reenvía con su código y su JSON, sin prefijo. Un error
-    con prefijo es del gestor y uno sin la forma de Anthropic es de algo en medio (proxy, CDN, el gestor roto)."""
+    con prefijo es del gestor y uno sin la forma de Anthropic es de algo en medio (proxy, CDN, el gestor roto), salvo
+    el 524 de Cloudflare: la petición sí llegó al gestor y pudo cobrarse, así que se trata como un timeout."""
     e = error_de(contenido)
     if e is None:
-        return DIRECTO
+        return SIN_RESPUESTA if estado_http in TIMEOUT_EN_MEDIO else DIRECTO
     if e["message"].startswith(PREFIJO):
         return LLAVE if estado_http == 401 else DIRECTO
     return TAL_CUAL
@@ -181,6 +185,8 @@ def clases(lib):
             elif que == DIRECTO:
                 motivo = "error_propio_gestor" if error_de(contenido) else "gestor_caido"
                 self.estado.regresar(motivo, resp.status_code)
+            elif que == SIN_RESPUESTA:
+                self.estado.timeout()
             else:
                 self.estado.bien()
             return que
@@ -213,7 +219,7 @@ def clases(lib):
                 pass
             finally:
                 resp.close()
-            if self._decision(resp, contenido) == TAL_CUAL:
+            if self._decision(resp, contenido) in (TAL_CUAL, SIN_RESPUESTA):
                 return self._plana(resp)
             return self.interno.handle_request(request)
 
@@ -243,7 +249,7 @@ def clases(lib):
                 pass
             finally:
                 await resp.aclose()
-            if self._decision(resp, contenido) == TAL_CUAL:
+            if self._decision(resp, contenido) in (TAL_CUAL, SIN_RESPUESTA):
                 return self._plana(resp)
             return await self.interno.handle_async_request(request)
 

@@ -117,7 +117,7 @@ def test_count_tokens_tambien_va_por_el_gestor():
     (503, del_gestor("api_error", "todavía no cargo los proyectos; reintenta")),
     # algo en medio: el proxy con el gestor caído, el gestor roto, un CDN, una ruta que el proxy no abre
     (502, b"Bad Gateway"), (503, b""), (504, b"Gateway Timeout"), (502, {"x": 1}),
-    (500, b"Internal Server Error"), (522, b"<html>origin timed out</html>"), (404, b""),
+    (500, b"Internal Server Error"), (522, b"<html>connection timed out</html>"), (404, b""),
     (503, {"error": "Service Unavailable"}),
 ])
 def test_regresa_directo_con_la_llave_de_anthropic_y_se_queda(gestor):
@@ -200,6 +200,18 @@ def test_sin_respuesta_no_se_repite_y_tres_abren_el_enfriamiento(falla, error):
     assert red.hosts() == ["gestor.prueba"] * 3
     assert sacbe.estado(GESTOR)["regresos"] == 1
     assert crear(c).id == "msg_directo"
+
+
+def test_el_524_de_cloudflare_es_un_timeout_y_no_se_repite():
+    """Cloudflare llegó al gestor y el gestor no contestó en 100 s: la petición pudo cobrarse."""
+    red = Red((524, b"<html>A timeout occurred</html>"))
+    c = cliente(red)
+    for _ in range(3):
+        with pytest.raises(anthropic.APIStatusError) as e:
+            crear(c)
+        assert e.value.status_code == 524
+    assert red.hosts() == ["gestor.prueba"] * 3
+    assert sacbe.estado(GESTOR)["regresos"] == 1 and crear(c).id == "msg_directo"
 
 
 def test_un_exito_reinicia_la_cuenta_de_cortes():
@@ -334,6 +346,8 @@ def test_asincrono_respeta_los_errores_de_anthropic_y_los_cortes():
     (500, b'{"detail":"x"}', "directo"),
     (503, b'{"error":{"message":"sin tipo"}}', "directo"),
     (400, b'[]', "directo"),
+    (524, b"<html>A timeout occurred</html>", "sin_respuesta"),
+    (524, b'{"type":"error","error":{"type":"api_error","message":"pasarela-ia: x"}}', "directo"),
 ])
 def test_decidir(estado_http, cuerpo, que):
     assert sacbe.decidir(estado_http, cuerpo) == que

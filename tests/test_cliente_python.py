@@ -139,6 +139,15 @@ def test_error_de_anthropic_se_devuelve_tal_cual(cargar, pedir, lib, estado_http
 
 
 @pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
+def test_el_524_de_cloudflare_sale_tal_cual_y_cuenta_como_timeout(cargar, pedir, lib):
+    mod, falso = cargar((524, b"<html>A timeout occurred</html>"))
+    for _ in range(3):
+        assert pedir(lib).status_code == 524
+    assert [p[0] for p in falso.pedidas] == ["pasarela-ia-api"] * 3 and mod.estado()["regresos"] == 1
+    assert pedir(lib).json() == {"de": "directo"}
+
+
+@pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
 @pytest.mark.parametrize("falla", ["ReadTimeout", "ReadError", "RemoteProtocolError"])
 def test_sin_respuesta_no_se_repite_y_tres_abren_enfriamiento(cargar, pedir, lib, falla):
     mod, falso = cargar(falla)

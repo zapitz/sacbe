@@ -107,9 +107,9 @@ Cada programa guarda dos cosas: su llave `pia_` y su propia llave de Anthropic, 
 1. **Pasa a directo** cuando la petición no llegó al gestor o cuando el gestor responde un error que no viene de Anthropic. La petición se repite tal cual hacia `api.anthropic.com` con la llave de Anthropic del programa. Son tres casos:
    - **No llegó:** no se pudo conectar, o la petición no se pudo mandar entera (`ConnectError`, `ConnectTimeout`, `WriteError` y `WriteTimeout` de httpx). El gestor lee el cuerpo completo antes de hablar con Anthropic, así que no hay cobro.
    - **Error propio del gestor:** cualquier código cuyo `error.message` empieza con `pasarela-ia:` (tope del programa, sin crédito, base caída, llave inválida).
-   - **Error de algo en medio:** cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic, con cualquier código. Por ejemplo el `502 Bad Gateway` de Traefik o el 502 vacío de Caddy con el gestor caído, un `500 Internal Server Error` del gestor roto, el 52x de Cloudflare o el 404 de un proxy que no abre la ruta.
+   - **Error de algo en medio:** cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic, con cualquier código. Por ejemplo el `502 Bad Gateway` de Traefik o el 502 vacío de Caddy con el gestor caído, un `500 Internal Server Error` del gestor roto, el 521, 522 o 523 de Cloudflare (no pudo llegar al gestor) o el 404 de un proxy que no abre la ruta.
 2. **Después del cambio, se queda 60 s en directo.** Pasado ese tiempo, la siguiente petición vuelve a probar el gestor. Si el gestor rechazó la llave `pia_` (401 con prefijo: llave rotada, dada de baja o mal copiada) se queda **600 s** y escribe una línea con `ALERTA`: es un error de configuración que no se arregla solo, el programa sigue funcionando con su llave de Anthropic y el gestor no ve ese gasto. Probar cada 60 s desde varios procesos juntaría llaves inválidas, y 20 en 10 minutos castigan la IP en la puerta pública, con todos los programas que salen por ella.
-3. **Si la petición ya salió y la respuesta no llega, nunca se repite en directo.** Es un timeout de lectura (`ReadTimeout`) o una conexión cortada mientras se espera (`ReadError`, `RemoteProtocolError`). El gestor pudo reenviarla a Anthropic y cobrarse; repetirla pagaría dos veces. El error sube al programa. **Tres seguidos abren el enfriamiento** de 60 s, como un cambio a directo. Una respuesta buena reinicia la cuenta.
+3. **Si la petición ya salió y la respuesta no llega, nunca se repite en directo.** Es un timeout de lectura (`ReadTimeout`), una conexión cortada mientras se espera (`ReadError`, `RemoteProtocolError`) o el `524` de Cloudflare, que dice que la petición llegó al gestor y no hubo respuesta en 100 s (sale tal cual). El gestor pudo reenviarla a Anthropic y cobrarse; repetirla pagaría dos veces. El error sube al programa. **Tres seguidos abren el enfriamiento** de 60 s, como un cambio a directo. Una respuesta buena reinicia la cuenta.
 4. **Los errores que vienen de Anthropic se devuelven tal cual, con cualquier código** (400, 401, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su mismo código y su JSON (`{"type": "error", "error": {"type": ..., "message": ...}}`), sin prefijo: así se reconocen. No son una caída del gestor y no se repiten en directo; un `504 timeout_error` de Anthropic, además, pudo cobrarse.
 5. **La conexión al gestor tiene timeout de 3 s** y el cliente del gestor usa **`max_retries=0`**: el SDK no reintenta solo, la regla decide.
 
@@ -120,9 +120,9 @@ Cada programa guarda dos cosas: su llave `pia_` y su propia llave de Anthropic, 
 | El gestor no reconoce la llave | `401 pasarela-ia: llave interna inválida` | directo 600 s y `ALERTA` |
 | Error de algo en medio | `502 Bad Gateway` de Traefik, `500` en texto | directo 60 s |
 | Error de Anthropic | `504 timeout_error`, `529 overloaded_error`, `400 invalid_request_error` | tal cual |
-| Salió y no hubo respuesta | `ReadTimeout`, `RemoteProtocolError` | sube el error; 3 seguidos, directo 60 s |
+| Salió y no hubo respuesta | `ReadTimeout`, `RemoteProtocolError`, `524` de Cloudflare | sube el error; 3 seguidos, directo 60 s |
 
-Hay dos casos que la regla no puede separar. Si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto y el cliente pasa a directo aunque el gestor ya la había reenviado. Y el gestor contesta con prefijo `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En los dos se puede pagar dos veces esa petición.
+Hay casos que la regla no puede separar. Si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto y el cliente pasa a directo aunque el gestor ya la había reenviado; lo mismo con el `504` en texto de un proxy que se cansó de esperar. Y el gestor contesta con prefijo `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En esos casos se puede pagar dos veces esa petición.
 
 Una conexión que el gestor cerró por estar inactiva también puede dar `RemoteProtocolError`. Con la regla 3 ese error sube; los reintentos propios del SDK (`max_retries`) lo repiten por el gestor en una conexión nueva, igual que sin Sacbé.
 
@@ -156,8 +156,8 @@ directo a api.anthropic.com, con la llave de Anthropic del programa. La regla es
     error que no viene de Anthropic: uno propio, cuyo error.message empieza con «pasarela-ia:», o uno de algo en
     medio (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic). Después del cambio, se queda
     ENFRIAMIENTO_S en directo; ENFRIAMIENTO_LLAVE_S si el gestor rechazó la llave pia_ (401 con prefijo).
-  - Si la petición ya salió y la respuesta no llega (timeout de lectura o conexión cortada), nunca se repite: pudo
-    llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
+  - Si la petición ya salió y la respuesta no llega (timeout de lectura, conexión cortada o el 524 de Cloudflare),
+    nunca se repite: pudo llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
   - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
   - El cliente del gestor tiene max_retries=0 y 3 s para conectar.
 
@@ -181,6 +181,7 @@ TIMEOUTS_SEGUIDOS = 3
 CONEXION_S = 3.0
 # Fallas en las que la petición no llegó entera al gestor: se puede mandar directo sin pagar dos veces.
 NO_SALIO = frozenset({"ConnectError", "ConnectTimeout", "WriteError", "WriteTimeout"})
+TIMEOUT_EN_MEDIO = frozenset({524})   # Cloudflare: llegó al gestor y no hubo respuesta en 100 s
 DIRECTO = "https://api.anthropic.com"
 
 
@@ -229,6 +230,13 @@ class ClienteConRespaldo:
             self._timeouts = 0
             self._hasta = self._reloj() + enfriamiento
 
+    def _sin_respuesta(self) -> None:
+        with self._candado:
+            self._timeouts += 1
+            abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
+        if abrir:
+            self._regresar()
+
     def llamar(self, fn):
         """`fn` recibe un cliente de Anthropic y hace la llamada, por ejemplo lambda c: c.messages.create(...)."""
         if self.en_directo():
@@ -241,6 +249,9 @@ class ClienteConRespaldo:
                 with self._candado:
                     self._timeouts = 0
                 raise                             # error de Anthropic: tal cual
+            if detalle is None and e.status_code in TIMEOUT_EN_MEDIO:
+                self._sin_respuesta()
+                raise                             # llegó al gestor y no hubo respuesta: no se repite
             if detalle is not None and e.status_code == 401:
                 print("ALERTA: el gestor rechazó la llave pia_; las peticiones salen directo", file=sys.stderr)
                 self._regresar(ENFRIAMIENTO_LLAVE_S)
@@ -251,11 +262,7 @@ class ClienteConRespaldo:
             if type(e.__cause__).__name__ in NO_SALIO:
                 self._regresar()
                 return _abrir(fn(self.directo))
-            with self._candado:                   # ya salió y no hubo respuesta: no se repite
-                self._timeouts += 1
-                abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
-            if abrir:
-                self._regresar()
+            self._sin_respuesta()                 # ya salió y no hubo respuesta: no se repite
             raise
         with self._candado:
             self._timeouts = 0

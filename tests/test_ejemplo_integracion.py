@@ -189,6 +189,15 @@ def test_sin_respuesta_no_se_repite_y_tres_abren_el_enfriamiento(falla, error):
     assert len(gestor.recibidas) == 3 and len(directo.recibidas) == 1
 
 
+def test_el_524_de_cloudflare_no_se_repite_y_tres_abren_el_enfriamiento():
+    gestor = Lado(lambda request: http.Response(524, text="<html>A timeout occurred</html>"))
+    _, cliente, _, directo = armar(gestor)
+    for _ in range(3):
+        with pytest.raises(anthropic.APIStatusError):
+            pedir(cliente)
+    assert len(gestor.recibidas) == 3 and directo.recibidas == [] and cliente.en_directo()
+
+
 def test_un_exito_reinicia_la_cuenta_de_timeouts():
     respuestas = iter(["lento", "lento", "ok", "lento", "lento"])
 

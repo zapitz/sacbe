@@ -50,7 +50,7 @@ Solo `POST /v1/messages` y `POST /v1/messages/count_tokens` van al gestor, con l
 
 1. **Pasa a directo** con tu llave de Anthropic cuando la petición no llegó al gestor (no conectó o no se pudo mandar) o cuando el gestor responde un error que no viene de Anthropic: uno propio, cuyo mensaje empieza con `pasarela-ia:` (por ejemplo, el programa llegó a su tope), o uno de algo en medio, como el `502 Bad Gateway` de tu proxy con el gestor caído (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic).
 2. **Se queda 60 s en directo** y después vuelve a probar el gestor. Si el gestor rechazó tu llave `pia_` (401 con prefijo), se queda **600 s** y escribe una `ALERTA`: revisa `SACBE_LLAVE`.
-3. **Si la petición ya salió y la respuesta no llega, no se manda a directo.** Es un timeout de lectura o una conexión cortada mientras espera (`ReadTimeout`, `ReadError`, `RemoteProtocolError`): el gestor pudo reenviarla a Anthropic y cobrarse. Tres seguidos abren los 60 s de directo.
+3. **Si la petición ya salió y la respuesta no llega, no se manda a directo.** Es un timeout de lectura, una conexión cortada mientras espera (`ReadTimeout`, `ReadError`, `RemoteProtocolError`) o el `524` de Cloudflare (llegó al gestor y no hubo respuesta en 100 s): el gestor pudo reenviarla a Anthropic y cobrarse. Tres seguidos abren los 60 s de directo.
 4. **Los errores de Anthropic llegan tal cual, con cualquier código** (400, 401, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su código y su JSON de error, sin prefijo: así se distinguen de los del gestor. Un `504 timeout_error` de Anthropic no es una caída del gestor.
 5. **Para conectar con el gestor espera 3 s** como máximo.
 
@@ -67,7 +67,7 @@ Cada cambio a directo se anota en stderr: `sacbe: regreso a conexion directa (mo
 
 Los reintentos propios del SDK (`max_retries`, 2 por defecto) siguen funcionando igual que sin Sacbé: un timeout o una conexión cortada se repiten por el gestor, nunca directo. Eso también cubre el caso común de una conexión inactiva que el gestor ya había cerrado. Si no quieres que el SDK repita nada que pudo cobrarse, crea el cliente con `max_retries=0`.
 
-Hay dos casos que no se pueden separar desde el programa: si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto; y el gestor contesta `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En los dos el programa pasa a directo y esa petición se puede pagar dos veces.
+Hay casos que no se pueden separar desde el programa: si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto (o 504 si se cansó de esperar); y el gestor contesta `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En esos casos el programa pasa a directo y esa petición se puede pagar dos veces.
 
 ## Casos especiales
 
