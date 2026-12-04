@@ -33,6 +33,8 @@ class Falso:
         if isinstance(self.gestor, str):
             raise getattr(self.lib, self.gestor)("falla de prueba")
         estado, cuerpo = self.gestor
+        if isinstance(cuerpo, bytes):
+            return self.lib.Response(estado, content=cuerpo)
         return self.lib.Response(estado, json=cuerpo)
 
 
@@ -91,37 +93,57 @@ def test_count_tokens_tambien(cargar, pedir, lib):
     assert falso.pedidas[0][1] == "/anthropic/v1/messages/count_tokens"
 
 
+def de_gestor(tipo, mensaje):
+    return {"type": "error", "error": {"type": tipo, "message": "pasarela-ia: " + mensaje}}
+
+
+def de_anthropic(tipo, mensaje):
+    return {"type": "error", "error": {"type": tipo, "message": mensaje}}
+
+
 @pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
 @pytest.mark.parametrize("gestor", [
-    "ConnectError", "ConnectTimeout", "RemoteProtocolError",
-    (502, {"x": 1}), (503, {"x": 1}), (504, {"x": 1}),
-    (402, {"error": {"message": "pasarela-ia: sin crédito"}}),
-    (401, {"error": {"message": "pasarela-ia: llave interna inválida"}}),
+    "ConnectError", "ConnectTimeout", "WriteError", "WriteTimeout",
+    (502, b"Bad Gateway"), (503, b""), (504, b"Gateway Timeout"), (502, {"x": 1}), (500, b"Internal Server Error"),
+    (402, de_gestor("billing_error", "sin crédito")),
+    (503, de_gestor("api_error", "todavía no cargo los proyectos; reintenta")),
 ])
 def test_regresa_directo_con_la_llave_original(cargar, pedir, gestor, lib):
     mod, falso = cargar(gestor)
     r = pedir(lib)
     assert r.json() == {"de": "directo"}
     assert falso.pedidas[-1] == ("api.anthropic.com", "/v1/messages", "directa", b'{"m": 1}')
-    assert mod.estado()["regresos"] == 1
+    assert mod.estado()["regresos"] == 1 and mod.estado()["llave_rechazada"] == 0
     # enfriamiento: la siguiente sale directo sin probar el gestor
     pedir(lib)
     assert [p[0] for p in falso.pedidas].count("pasarela-ia-api") == 1
 
 
 @pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
-def test_error_de_anthropic_se_devuelve_tal_cual(cargar, pedir, lib):
-    mod, falso = cargar((429, {"error": {"message": "rate limited"}}))
+def test_llave_rechazada_regresa_con_alerta_y_enfriamiento_largo(cargar, pedir, lib, capsys):
+    mod, falso = cargar((401, de_gestor("authentication_error", "llave interna inválida")))
+    assert pedir(lib).json() == {"de": "directo"}
+    assert mod.estado()["llave_rechazada"] == 1 and "ALERTA" in capsys.readouterr().err
+    assert mod._estado["hasta"] - mod.time.monotonic() > mod.ENFRIAMIENTO_S
+
+
+@pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
+@pytest.mark.parametrize("estado_http,tipo", [(429, "rate_limit_error"), (504, "timeout_error"), (503, "api_error"),
+                                              (502, "api_error"), (529, "overloaded_error"),
+                                              (401, "authentication_error")])
+def test_error_de_anthropic_se_devuelve_tal_cual(cargar, pedir, lib, estado_http, tipo):
+    mod, falso = cargar((estado_http, de_anthropic(tipo, "de Anthropic")))
     r = pedir(lib)
-    assert r.status_code == 429 and r.json()["error"]["message"] == "rate limited"
+    assert r.status_code == estado_http and r.json()["error"]["message"] == "de Anthropic"
     assert len(falso.pedidas) == 1 and mod.estado()["regresos"] == 0
 
 
 @pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
-def test_read_timeout_no_se_repite_y_tres_abren_enfriamiento(cargar, pedir, lib):
-    mod, falso = cargar("ReadTimeout")
+@pytest.mark.parametrize("falla", ["ReadTimeout", "ReadError", "RemoteProtocolError"])
+def test_sin_respuesta_no_se_repite_y_tres_abren_enfriamiento(cargar, pedir, lib, falla):
+    mod, falso = cargar(falla)
     for _ in range(3):
-        with pytest.raises(lib.ReadTimeout):
+        with pytest.raises(getattr(lib, falla)):
             pedir(lib)
     assert all(p[0] == "pasarela-ia-api" for p in falso.pedidas) and len(falso.pedidas) == 3
     assert mod.estado()["regresos"] == 1

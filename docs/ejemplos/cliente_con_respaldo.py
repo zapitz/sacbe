@@ -3,18 +3,23 @@
 Usa dos clientes del SDK oficial `anthropic` (0.x, 1.x o 2.x): uno hacia el gestor, con la llave pia_, y otro
 directo a api.anthropic.com, con la llave de Anthropic del programa. La regla es la de docs/conectar-programas.md:
 
-  - Pasa a directo si no se pudo conectar con el gestor, si el gestor responde 502, 503 o 504, o si responde un
-    error cuyo error.message empieza con «pasarela-ia:». Después del cambio, se queda ENFRIAMIENTO_S en directo.
-  - Un timeout de lectura nunca se repite (la petición pudo llegar a Anthropic y cobrarse). Tres seguidos abren
-    el enfriamiento.
-  - Los errores propios de Anthropic se devuelven tal cual.
+  - Pasa a directo si la petición no llegó al gestor (no conectó o no se pudo mandar) o si el gestor responde un
+    error que no viene de Anthropic: uno propio, cuyo error.message empieza con «pasarela-ia:», o uno de algo en
+    medio (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic). Después del cambio, se queda
+    ENFRIAMIENTO_S en directo; ENFRIAMIENTO_LLAVE_S si el gestor rechazó la llave pia_ (401 con prefijo).
+  - Si la petición ya salió y la respuesta no llega (timeout de lectura o conexión cortada), nunca se repite: pudo
+    llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
+  - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
   - El cliente del gestor tiene max_retries=0 y 3 s para conectar.
 
 Uso:
     cliente = ClienteConRespaldo.desde_entorno()
     respuesta = cliente.llamar(lambda c: c.messages.create(model="claude-...", max_tokens=512, messages=[...]))
+    with cliente.llamar(lambda c: c.messages.stream(model="claude-...", max_tokens=512, messages=[...])) as s:
+        texto = "".join(s.text_stream)
 """
 import os
+import sys
 import threading
 import time
 
@@ -22,22 +27,29 @@ import anthropic
 
 PREFIJO = "pasarela-ia:"
 ENFRIAMIENTO_S = 60.0
+ENFRIAMIENTO_LLAVE_S = 600.0
 TIMEOUTS_SEGUIDOS = 3
 CONEXION_S = 3.0
-CAIDA = frozenset({502, 503, 504})
-# Fallas en las que la petición no llegó al gestor (o llegó rota) y se puede mandar directo sin pagar dos veces.
-DE_CONEXION = frozenset({"ConnectError", "ConnectTimeout", "ReadError", "WriteError", "WriteTimeout",
-                         "RemoteProtocolError"})
+# Fallas en las que la petición no llegó entera al gestor: se puede mandar directo sin pagar dos veces.
+NO_SALIO = frozenset({"ConnectError", "ConnectTimeout", "WriteError", "WriteTimeout"})
 DIRECTO = "https://api.anthropic.com"
 
 
-def _mensaje(error: anthropic.APIStatusError) -> str:
-    cuerpo = error.body
-    if isinstance(cuerpo, dict):
-        detalle = cuerpo.get("error")
-        if isinstance(detalle, dict) and isinstance(detalle.get("message"), str):
-            return detalle["message"]
-    return ""
+def _error(e: anthropic.APIStatusError):
+    """El objeto error si el cuerpo tiene la forma de error de Anthropic (error.type y error.message); si no, None."""
+    cuerpo = e.body
+    detalle = cuerpo.get("error") if isinstance(cuerpo, dict) else None
+    if isinstance(detalle, dict) and isinstance(detalle.get("type"), str) and isinstance(detalle.get("message"), str):
+        return detalle
+    return None
+
+
+def _abrir(resultado):
+    """messages.stream() regresa un gestor de contexto que hace la petición al entrar al with. Se entra aquí, dentro
+    de la regla, y se regresa el stream ya abierto, que también se usa con with."""
+    if type(resultado).__name__.endswith("StreamManager"):
+        return resultado.__enter__()
+    return resultado
 
 
 class ClienteConRespaldo:
@@ -63,38 +75,39 @@ class ClienteConRespaldo:
     def en_directo(self) -> bool:
         return self._reloj() < self._hasta
 
-    def _regresar(self) -> None:
+    def _regresar(self, enfriamiento: float = ENFRIAMIENTO_S) -> None:
         with self._candado:
-            self._hasta = self._reloj() + ENFRIAMIENTO_S
+            self._timeouts = 0
+            self._hasta = self._reloj() + enfriamiento
 
     def llamar(self, fn):
         """`fn` recibe un cliente de Anthropic y hace la llamada, por ejemplo lambda c: c.messages.create(...)."""
         if self.en_directo():
-            return fn(self.directo)
+            return _abrir(fn(self.directo))
         try:
-            respuesta = fn(self.gestor)
+            respuesta = _abrir(fn(self.gestor))
         except anthropic.APIStatusError as e:
-            with self._candado:
-                self._timeouts = 0
-            if e.status_code in CAIDA or _mensaje(e).startswith(PREFIJO):
-                self._regresar()
-                return fn(self.directo)
-            raise                                 # error de Anthropic: tal cual
-        except anthropic.APIConnectionError as e:  # APITimeoutError es una subclase: se distingue por la causa
-            if type(e.__cause__).__name__ in DE_CONEXION:
+            detalle = _error(e)
+            if detalle is not None and not detalle["message"].startswith(PREFIJO):
                 with self._candado:
                     self._timeouts = 0
+                raise                             # error de Anthropic: tal cual
+            if detalle is not None and e.status_code == 401:
+                print("ALERTA: el gestor rechazó la llave pia_; las peticiones salen directo", file=sys.stderr)
+                self._regresar(ENFRIAMIENTO_LLAVE_S)
+            else:
+                self._regresar()                  # error del gestor o de algo en medio
+            return _abrir(fn(self.directo))
+        except anthropic.APIConnectionError as e:  # APITimeoutError es una subclase: se distingue por la causa
+            if type(e.__cause__).__name__ in NO_SALIO:
                 self._regresar()
-                return fn(self.directo)
-            if isinstance(e, anthropic.APITimeoutError):
-                with self._candado:
-                    self._timeouts += 1
-                    abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
-                    if abrir:
-                        self._timeouts = 0
-                if abrir:
-                    self._regresar()
-            raise                                 # timeout de lectura: no se repite
+                return _abrir(fn(self.directo))
+            with self._candado:                   # ya salió y no hubo respuesta: no se repite
+                self._timeouts += 1
+                abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
+            if abrir:
+                self._regresar()
+            raise
         with self._candado:
             self._timeouts = 0
         return respuesta

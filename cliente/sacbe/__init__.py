@@ -18,9 +18,10 @@ import sys
 
 import anthropic as _anthropic
 
-from ._transporte import CONEXION_S, ENFRIAMIENTO_S, PREFIJO, Estado, _clases, clases, estado_de
+from ._transporte import (CONEXION_S, ENFRIAMIENTO_LLAVE_S, ENFRIAMIENTO_S, PREFIJO, Estado, _clases, clases,
+                          decidir, estado_de)
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"
 __all__ = ["Anthropic", "AsyncAnthropic", "configuracion", "estado", "__version__"]
 
 
@@ -32,7 +33,9 @@ def configuracion(url: str | None = None, llave: str | None = None):
 
 
 def estado(url: str | None = None) -> dict:
-    """Cuántas peticiones fueron por el gestor, cuántas veces regresó a directo y si está en directo ahora."""
+    """Cómo va la regla en este proceso: peticiones que fueron por el gestor (enrutadas), cambios a directo (regresos),
+    si está en directo ahora, cortes seguidos sin respuesta (timeouts_seguidos), cuántas veces el gestor rechazó la
+    llave pia_ (llave_rechazada, más de 0 es un error de configuración) y el motivo y estado HTTP del último cambio."""
     cfg = configuracion(url, "x")
     return estado_de(cfg[0]).resumen() if cfg else {}
 

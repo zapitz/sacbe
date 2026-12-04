@@ -84,7 +84,7 @@ Sacbé is a self-hosted key and credit manager for the Anthropic API, for **your
 - Gives each program its own internal `pia_` key and an optional monthly cap (warn or hard stop).
 - Records model, tokens, estimated cost and organization per request, never the content.
 - Ships a read-only internal panel and a login panel behind Cloudflare Access, with owner, finance, responsible and reader roles.
-- Clients fall back to calling Anthropic directly when the gateway fails (connection error, 502/503/504, or an error whose message starts with `pasarela-ia:`), stay direct for 60 s, and never retry a read timeout.
+- Clients fall back to calling Anthropic directly when the gateway fails (the request could not be sent, an error whose message starts with `pasarela-ia:`, or an error that is not Anthropic's JSON error, such as a proxy's 502), stay direct for 60 s (600 s with a loud warning if the gateway rejects the program's key), pass Anthropic's own errors through with any status code, and never resend a request that already left (read timeout or dropped connection).
 
 It does not use or convert claude.ai or Claude Code subscriptions, it is not meant for reselling or sharing access with third parties, and it is not a secrets vault. API use is subject to Anthropic's commercial terms: https://www.anthropic.com/legal/commercial-terms.
 

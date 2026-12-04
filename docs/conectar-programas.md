@@ -102,29 +102,43 @@ Todo lo que contesta Anthropic sale tal cual, con su código y su cuerpo. Por la
 
 ## La regla de respaldo directo
 
-Cada programa guarda dos cosas: su llave `pia_` y su propia llave de Anthropic, para hablar directo cuando el gestor no puede. La regla:
+Cada programa guarda dos cosas: su llave `pia_` y su propia llave de Anthropic, para hablar directo cuando el gestor no puede. La regla tiene que distinguir dos preguntas: si el error viene de Anthropic o del camino hacia Anthropic (el gestor, tu proxy inverso, un CDN), y si la petición ya pudo cobrarse.
 
-1. **Pasa a directo** si no se pudo conectar con el gestor, si el gestor responde 502, 503 o 504, o si responde un error cuyo `error.message` empieza con `pasarela-ia:`. La petición se repite tal cual hacia `api.anthropic.com` con la llave de Anthropic del programa.
-2. **Después del cambio, se queda 60 s en directo.** Pasado ese tiempo, la siguiente petición vuelve a probar el gestor.
-3. **Un timeout de lectura nunca se repite.** La petición pudo llegar a Anthropic y cobrarse; repetirla pagaría dos veces. El error sube al programa. **Tres seguidos abren el enfriamiento** de 60 s, como un cambio a directo. Una respuesta buena reinicia la cuenta.
-4. **Los errores propios de Anthropic se devuelven tal cual** (400, 401 de Anthropic, 429, 529 y demás). No se repiten en directo.
+1. **Pasa a directo** cuando la petición no llegó al gestor o cuando el gestor responde un error que no viene de Anthropic. La petición se repite tal cual hacia `api.anthropic.com` con la llave de Anthropic del programa. Son tres casos:
+   - **No llegó:** no se pudo conectar, o la petición no se pudo mandar entera (`ConnectError`, `ConnectTimeout`, `WriteError` y `WriteTimeout` de httpx). El gestor lee el cuerpo completo antes de hablar con Anthropic, así que no hay cobro.
+   - **Error propio del gestor:** cualquier código cuyo `error.message` empieza con `pasarela-ia:` (tope del programa, sin crédito, base caída, llave inválida).
+   - **Error de algo en medio:** cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic, con cualquier código. Por ejemplo el `502 Bad Gateway` de Traefik o el 502 vacío de Caddy con el gestor caído, un `500 Internal Server Error` del gestor roto, el 52x de Cloudflare o el 404 de un proxy que no abre la ruta.
+2. **Después del cambio, se queda 60 s en directo.** Pasado ese tiempo, la siguiente petición vuelve a probar el gestor. Si el gestor rechazó la llave `pia_` (401 con prefijo: llave rotada, dada de baja o mal copiada) se queda **600 s** y escribe una línea con `ALERTA`: es un error de configuración que no se arregla solo, el programa sigue funcionando con su llave de Anthropic y el gestor no ve ese gasto. Probar cada 60 s desde varios procesos juntaría llaves inválidas, y 20 en 10 minutos castigan la IP en la puerta pública, con todos los programas que salen por ella.
+3. **Si la petición ya salió y la respuesta no llega, nunca se repite en directo.** Es un timeout de lectura (`ReadTimeout`) o una conexión cortada mientras se espera (`ReadError`, `RemoteProtocolError`). El gestor pudo reenviarla a Anthropic y cobrarse; repetirla pagaría dos veces. El error sube al programa. **Tres seguidos abren el enfriamiento** de 60 s, como un cambio a directo. Una respuesta buena reinicia la cuenta.
+4. **Los errores que vienen de Anthropic se devuelven tal cual, con cualquier código** (400, 401, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su mismo código y su JSON (`{"type": "error", "error": {"type": ..., "message": ...}}`), sin prefijo: así se reconocen. No son una caída del gestor y no se repiten en directo; un `504 timeout_error` de Anthropic, además, pudo cobrarse.
 5. **La conexión al gestor tiene timeout de 3 s** y el cliente del gestor usa **`max_retries=0`**: el SDK no reintenta solo, la regla decide.
 
-Las fallas que cuentan como "no se pudo conectar" son `ConnectError`, `ConnectTimeout`, `ReadError`, `WriteError`, `WriteTimeout` y `RemoteProtocolError` de httpx. `ReadTimeout` y `PoolTimeout` cuentan como timeout de lectura.
+| Qué pasó | Ejemplo | Qué hace |
+|---|---|---|
+| No conectó o no se pudo mandar | gestor apagado, `ConnectError` | directo 60 s |
+| Error del gestor | `402 pasarela-ia: todas las fuentes están agotadas` | directo 60 s |
+| El gestor no reconoce la llave | `401 pasarela-ia: llave interna inválida` | directo 600 s y `ALERTA` |
+| Error de algo en medio | `502 Bad Gateway` de Traefik, `500` en texto | directo 60 s |
+| Error de Anthropic | `504 timeout_error`, `529 overloaded_error`, `400 invalid_request_error` | tal cual |
+| Salió y no hubo respuesta | `ReadTimeout`, `RemoteProtocolError` | sube el error; 3 seguidos, directo 60 s |
+
+Hay dos casos que la regla no puede separar. Si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto y el cliente pasa a directo aunque el gestor ya la había reenviado. Y el gestor contesta con prefijo `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En los dos se puede pagar dos veces esa petición.
+
+Una conexión que el gestor cerró por estar inactiva también puede dar `RemoteProtocolError`. Con la regla 3 ese error sube; los reintentos propios del SDK (`max_retries`) lo repiten por el gestor en una conexión nueva, igual que sin Sacbé.
 
 ## La forma más fácil en Python: la librería `sacbe`
 
 Si tu programa usa el SDK oficial de Anthropic, instala la librería y cambia una línea:
 
 ```bash
-pip install "sacbe @ git+https://github.com/zapitz/sacbe@v0.2.0#subdirectory=cliente"
+pip install "sacbe @ git+https://github.com/zapitz/sacbe@v0.4.0#subdirectory=cliente"
 ```
 
 ```python
 from sacbe import Anthropic   # en lugar de: from anthropic import Anthropic
 ```
 
-Con `SACBE_URL`, `SACBE_LLAVE` y `ANTHROPIC_API_KEY` en el entorno, aplica la regla de arriba por debajo del SDK. Una diferencia: los reintentos propios del SDK (`max_retries`, 2 por defecto) siguen activos, así que un timeout de lectura sí se repite por el gestor como se repetiría sin Sacbé. Para cumplir la regla 3 al pie de la letra, crea el cliente con `max_retries=0`. Detalles en [cliente/README.md](../cliente/README.md).
+Con `SACBE_URL`, `SACBE_LLAVE` y `ANTHROPIC_API_KEY` en el entorno, aplica la regla de arriba por debajo del SDK, en el transporte HTTP: cubre `messages.create` (con o sin stream), `messages.stream()` y `count_tokens`. Una diferencia: los reintentos propios del SDK (`max_retries`, 2 por defecto) siguen activos, así que un timeout de lectura o una conexión cortada sí se repiten por el gestor, como se repetirían sin Sacbé. Para cumplir la regla 3 al pie de la letra, crea el cliente con `max_retries=0`. Para ver cómo va dentro del programa, `sacbe.estado()`: `llave_rechazada` mayor que cero quiere decir que hay que revisar `SACBE_LLAVE`. Detalles en [cliente/README.md](../cliente/README.md).
 
 Las otras dos opciones siguen sirviendo: el ejemplo de abajo, si prefieres ver y controlar la regla en tu código, y el parche `sitecustomize.py`, si no puedes tocar el código del programa.
 
@@ -138,18 +152,23 @@ Dos clientes del SDK `anthropic` y una función de respaldo. Es el archivo [ejem
 Usa dos clientes del SDK oficial `anthropic` (0.x, 1.x o 2.x): uno hacia el gestor, con la llave pia_, y otro
 directo a api.anthropic.com, con la llave de Anthropic del programa. La regla es la de docs/conectar-programas.md:
 
-  - Pasa a directo si no se pudo conectar con el gestor, si el gestor responde 502, 503 o 504, o si responde un
-    error cuyo error.message empieza con «pasarela-ia:». Después del cambio, se queda ENFRIAMIENTO_S en directo.
-  - Un timeout de lectura nunca se repite (la petición pudo llegar a Anthropic y cobrarse). Tres seguidos abren
-    el enfriamiento.
-  - Los errores propios de Anthropic se devuelven tal cual.
+  - Pasa a directo si la petición no llegó al gestor (no conectó o no se pudo mandar) o si el gestor responde un
+    error que no viene de Anthropic: uno propio, cuyo error.message empieza con «pasarela-ia:», o uno de algo en
+    medio (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic). Después del cambio, se queda
+    ENFRIAMIENTO_S en directo; ENFRIAMIENTO_LLAVE_S si el gestor rechazó la llave pia_ (401 con prefijo).
+  - Si la petición ya salió y la respuesta no llega (timeout de lectura o conexión cortada), nunca se repite: pudo
+    llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
+  - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
   - El cliente del gestor tiene max_retries=0 y 3 s para conectar.
 
 Uso:
     cliente = ClienteConRespaldo.desde_entorno()
     respuesta = cliente.llamar(lambda c: c.messages.create(model="claude-...", max_tokens=512, messages=[...]))
+    with cliente.llamar(lambda c: c.messages.stream(model="claude-...", max_tokens=512, messages=[...])) as s:
+        texto = "".join(s.text_stream)
 """
 import os
+import sys
 import threading
 import time
 
@@ -157,22 +176,29 @@ import anthropic
 
 PREFIJO = "pasarela-ia:"
 ENFRIAMIENTO_S = 60.0
+ENFRIAMIENTO_LLAVE_S = 600.0
 TIMEOUTS_SEGUIDOS = 3
 CONEXION_S = 3.0
-CAIDA = frozenset({502, 503, 504})
-# Fallas en las que la petición no llegó al gestor (o llegó rota) y se puede mandar directo sin pagar dos veces.
-DE_CONEXION = frozenset({"ConnectError", "ConnectTimeout", "ReadError", "WriteError", "WriteTimeout",
-                         "RemoteProtocolError"})
+# Fallas en las que la petición no llegó entera al gestor: se puede mandar directo sin pagar dos veces.
+NO_SALIO = frozenset({"ConnectError", "ConnectTimeout", "WriteError", "WriteTimeout"})
 DIRECTO = "https://api.anthropic.com"
 
 
-def _mensaje(error: anthropic.APIStatusError) -> str:
-    cuerpo = error.body
-    if isinstance(cuerpo, dict):
-        detalle = cuerpo.get("error")
-        if isinstance(detalle, dict) and isinstance(detalle.get("message"), str):
-            return detalle["message"]
-    return ""
+def _error(e: anthropic.APIStatusError):
+    """El objeto error si el cuerpo tiene la forma de error de Anthropic (error.type y error.message); si no, None."""
+    cuerpo = e.body
+    detalle = cuerpo.get("error") if isinstance(cuerpo, dict) else None
+    if isinstance(detalle, dict) and isinstance(detalle.get("type"), str) and isinstance(detalle.get("message"), str):
+        return detalle
+    return None
+
+
+def _abrir(resultado):
+    """messages.stream() regresa un gestor de contexto que hace la petición al entrar al with. Se entra aquí, dentro
+    de la regla, y se regresa el stream ya abierto, que también se usa con with."""
+    if type(resultado).__name__.endswith("StreamManager"):
+        return resultado.__enter__()
+    return resultado
 
 
 class ClienteConRespaldo:
@@ -198,38 +224,39 @@ class ClienteConRespaldo:
     def en_directo(self) -> bool:
         return self._reloj() < self._hasta
 
-    def _regresar(self) -> None:
+    def _regresar(self, enfriamiento: float = ENFRIAMIENTO_S) -> None:
         with self._candado:
-            self._hasta = self._reloj() + ENFRIAMIENTO_S
+            self._timeouts = 0
+            self._hasta = self._reloj() + enfriamiento
 
     def llamar(self, fn):
         """`fn` recibe un cliente de Anthropic y hace la llamada, por ejemplo lambda c: c.messages.create(...)."""
         if self.en_directo():
-            return fn(self.directo)
+            return _abrir(fn(self.directo))
         try:
-            respuesta = fn(self.gestor)
+            respuesta = _abrir(fn(self.gestor))
         except anthropic.APIStatusError as e:
-            with self._candado:
-                self._timeouts = 0
-            if e.status_code in CAIDA or _mensaje(e).startswith(PREFIJO):
-                self._regresar()
-                return fn(self.directo)
-            raise                                 # error de Anthropic: tal cual
-        except anthropic.APIConnectionError as e:  # APITimeoutError es una subclase: se distingue por la causa
-            if type(e.__cause__).__name__ in DE_CONEXION:
+            detalle = _error(e)
+            if detalle is not None and not detalle["message"].startswith(PREFIJO):
                 with self._candado:
                     self._timeouts = 0
+                raise                             # error de Anthropic: tal cual
+            if detalle is not None and e.status_code == 401:
+                print("ALERTA: el gestor rechazó la llave pia_; las peticiones salen directo", file=sys.stderr)
+                self._regresar(ENFRIAMIENTO_LLAVE_S)
+            else:
+                self._regresar()                  # error del gestor o de algo en medio
+            return _abrir(fn(self.directo))
+        except anthropic.APIConnectionError as e:  # APITimeoutError es una subclase: se distingue por la causa
+            if type(e.__cause__).__name__ in NO_SALIO:
                 self._regresar()
-                return fn(self.directo)
-            if isinstance(e, anthropic.APITimeoutError):
-                with self._candado:
-                    self._timeouts += 1
-                    abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
-                    if abrir:
-                        self._timeouts = 0
-                if abrir:
-                    self._regresar()
-            raise                                 # timeout de lectura: no se repite
+                return _abrir(fn(self.directo))
+            with self._candado:                   # ya salió y no hubo respuesta: no se repite
+                self._timeouts += 1
+                abrir = self._timeouts >= TIMEOUTS_SEGUIDOS
+            if abrir:
+                self._regresar()
+            raise
         with self._candado:
             self._timeouts = 0
         return respuesta
@@ -244,11 +271,16 @@ cliente = ClienteConRespaldo.desde_entorno()   # PASARELA_IA_URL, PASARELA_IA_LL
 r = cliente.llamar(lambda c: c.messages.create(
     model="claude-ultimo-sonnet", max_tokens=512,
     messages=[{"role": "user", "content": "Hola"}]))
+
+with cliente.llamar(lambda c: c.messages.stream(
+        model="claude-ultimo-sonnet", max_tokens=512,
+        messages=[{"role": "user", "content": "Hola"}])) as s:
+    texto = "".join(s.text_stream)
 ```
 
-Con `stream=True` la regla aplica al abrir el stream: un error del gestor llega antes del primer evento. Si el stream se corta a la mitad, no se repite.
+Con `stream=True` o con `messages.stream()` la regla aplica al abrir el stream: un error del gestor llega antes del primer evento. `messages.stream()` hace la petición al entrar al `with`, así que `llamar()` lo abre por dentro y regresa el stream ya abierto; usa el `with` sobre lo que regresa `llamar()`. Si el stream se corta a la mitad, no se repite.
 
-Si el programa es asíncrono, la misma lógica sirve con `anthropic.AsyncAnthropic` y `await` en `llamar`.
+Si el programa es asíncrono, la misma lógica sirve con `anthropic.AsyncAnthropic` y `await` en `llamar`; para `messages.stream()`, entra con `await resultado.__aenter__()` en lugar de `__enter__()`.
 
 ## Parche automático para Python: `sitecustomize.py`
 
@@ -273,6 +305,7 @@ Qué hace:
 - Parcha `HTTPTransport` y `AsyncHTTPTransport` de **httpx** y de **httpx2**. El SDK de Anthropic 0.x usa httpx; el 1.x y el 2.x usan httpx2. Con eso cubre del 0.x al 2.x sin tocar la imagen.
 - Solo desvía `POST /v1/messages` y `POST /v1/messages/count_tokens` que van a `api.anthropic.com`. Lotes, archivos y modelos siguen directo.
 - Cambia la llave del programa por `PASARELA_IA_LLAVE` en la misma cabecera que usaba (`x-api-key` o `Authorization: Bearer`) y aplica la regla de respaldo con la petición original.
+- Si el gestor rechaza la llave, escribe en stderr `ALERTA el gestor rechazo la llave interna` y se queda 600 s en directo. `estado()` lleva la cuenta en `llave_rechazada`.
 - Al arrancar, mira qué librería importa el SDK de `anthropic` instalado. Si no es una de las que cubre, escribe en stderr `ALERTA el SDK de anthropic usa '...' y no esta cubierta`: esas llamadas saldrían directo sin que el gestor las vea.
 - Sin `PASARELA_IA_URL` o sin `PASARELA_IA_LLAVE` no hace nada. Nunca impide que el programa arranque.
 

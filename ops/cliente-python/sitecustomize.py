@@ -8,10 +8,13 @@ Aplica la regla de respaldo directo de docs/conectar-programas.md a nivel de HTT
 de httpx y de httpx2 (el SDK 0.x usa httpx; el 1.x y el 2.x, httpx2), para no tocar el código ni la imagen de cada
 programa:
   - Solo POST /v1/messages y /v1/messages/count_tokens a api.anthropic.com van al gestor, con la llave interna.
-  - Regreso a directo (la petición ORIGINAL, con su llave) si falla la conexión, si el gestor responde
-    502/503/504 o un error cuyo error.message empieza con «pasarela-ia:». Luego 60 s directo.
-  - Los errores de Anthropic se devuelven tal cual. Un ReadTimeout NO se repite (pagaría dos veces);
-    3 seguidos abren el enfriamiento.
+  - Regreso a directo (la petición ORIGINAL, con su llave) si la petición no llegó al gestor (ConnectError,
+    ConnectTimeout, WriteError, WriteTimeout) o si el gestor responde un error que no viene de Anthropic: uno
+    propio (error.message empieza con «pasarela-ia:») o uno de algo en medio (vacío, HTML, texto o JSON sin la
+    forma de error de Anthropic). Luego 60 s directo; 600 s y una ALERTA si el gestor rechazó la llave (401).
+  - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
+  - Si la petición ya salió y no hay respuesta (ReadTimeout, ReadError, RemoteProtocolError) NO se repite en
+    directo (pagaría dos veces); 3 seguidos abren el enfriamiento.
 Para quitarla: borrar PYTHONPATH y el montaje del compose y recrear el contenedor.
 """
 
@@ -29,10 +32,10 @@ RUTAS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
 PREFIJO = "pasarela-ia:"
 CONEXION_S = 3.0
 ENFRIAMIENTO_S = 60.0
-CAIDA = frozenset({502, 503, 504})
+ENFRIAMIENTO_LLAVE_S = 600.0
 TIMEOUTS_SEGUIDOS = 3
 
-_estado = {"hasta": 0.0, "timeouts": 0, "enrutadas": 0, "regresos": 0}
+_estado = {"hasta": 0.0, "timeouts": 0, "enrutadas": 0, "regresos": 0, "llave_rechazada": 0}
 _candado = threading.Lock()
 
 
@@ -50,11 +53,12 @@ def _aviso(msg):
         pass
 
 
-def _regresar(motivo, estado_http=None):
+def _regresar(motivo, estado_http=None, enfriamiento=ENFRIAMIENTO_S):
     with _candado:
         _estado["regresos"] += 1
-        _estado["hasta"] = time.monotonic() + ENFRIAMIENTO_S
-    _aviso(f"regreso a conexion directa (motivo={motivo} estado={estado_http or '-'}), directo {int(ENFRIAMIENTO_S)}s")
+        _estado["timeouts"] = 0
+        _estado["hasta"] = time.monotonic() + enfriamiento
+    _aviso(f"regreso a conexion directa (motivo={motivo} estado={estado_http or '-'}), directo {int(enfriamiento)}s")
 
 
 def _aplica(request):
@@ -62,20 +66,50 @@ def _aplica(request):
             and time.monotonic() >= _estado["hasta"])
 
 
-def _mensaje(contenido):
+def _error(contenido):
+    """El objeto error si el cuerpo tiene la forma de error de Anthropic (error.type y error.message, texto)."""
     try:
-        m = json.loads(contenido)["error"]["message"]
-        return m if isinstance(m, str) else ""
+        e = json.loads(contenido)["error"]
     except Exception:
-        return ""
+        return None
+    if isinstance(e, dict) and isinstance(e.get("type"), str) and isinstance(e.get("message"), str):
+        return e
+    return None
+
+
+def _decidir(estado_http, contenido):
+    """True si la respuesta de error se devuelve tal cual (es de Anthropic); False si se repite en directo."""
+    e = _error(contenido)
+    if e is not None and not e["message"].startswith(PREFIJO):
+        _estado["enrutadas"] += 1
+        return True
+    if e is not None and estado_http == 401:
+        with _candado:
+            _estado["llave_rechazada"] += 1
+        _aviso("ALERTA el gestor rechazo la llave interna (revisa PASARELA_IA_LLAVE); las peticiones salen directo")
+        _regresar("llave_rechazada", estado_http, ENFRIAMIENTO_LLAVE_S)
+    else:
+        _regresar("error_propio_gestor" if e is not None else "gestor_caido", estado_http)
+    return False
+
+
+def _sin_respuesta():
+    """La petición ya salió y no hubo respuesta: no se repite; tres seguidas abren el enfriamiento."""
+    with _candado:
+        _estado["timeouts"] += 1
+        abrir = _estado["timeouts"] >= TIMEOUTS_SEGUIDOS
+    if abrir:
+        _regresar("timeouts_seguidos")
 
 
 def _instalar(httpx):
     """Parcha una librería con la forma de httpx (httpx o httpx2, que usa el SDK de Anthropic 1.x y 2.x)."""
     if getattr(httpx, "_pasarela_ia_instalada", False):
         return
-    errores_conexion = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError,
-                        httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError)
+    # La petición no llegó entera al gestor (lee el cuerpo completo antes de reenviar): se puede repetir directo.
+    no_salio = (httpx.ConnectError, httpx.ConnectTimeout, httpx.WriteError, httpx.WriteTimeout)
+    # Ya salió y no hubo respuesta: el gestor pudo reenviarla a Anthropic y cobrarse.
+    sin_respuesta = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.PoolTimeout)
 
     def hacia_gestor(request, url, llave):
         headers = [(k, v) for k, v in request.headers.raw
@@ -109,35 +143,26 @@ def _instalar(httpx):
         request.read()
         try:
             resp = original_sync(self, hacia_gestor(request, *cfg))
-        except errores_conexion as e:
+        except no_salio as e:
             _regresar(type(e).__name__)
             return original_sync(self, request)
-        except (httpx.ReadTimeout, httpx.PoolTimeout):
-            with _candado:
-                _estado["timeouts"] += 1
-                abrir = _estado["timeouts"] >= TIMEOUTS_SEGUIDOS
-                if abrir:
-                    _estado["timeouts"] = 0
-            if abrir:
-                _regresar("timeouts_seguidos")
+        except sin_respuesta:
+            _sin_respuesta()
             raise
         _estado["timeouts"] = 0
-        if resp.status_code in CAIDA:
-            resp.close()
-            _regresar("gestor_caido", resp.status_code)
-            return original_sync(self, request)
         if resp.status_code < 400:
             _estado["enrutadas"] += 1
             return resp
+        contenido = None
         try:
-            resp.read()
+            contenido = resp.read()
+        except httpx.HTTPError:
+            pass
         finally:
             resp.close()
-        if _mensaje(resp.content).startswith(PREFIJO):
-            _regresar("error_propio_gestor", resp.status_code)
-            return original_sync(self, request)
-        _estado["enrutadas"] += 1
-        return copia_plana(resp)
+        if _decidir(resp.status_code, contenido):
+            return copia_plana(resp)
+        return original_sync(self, request)
 
     async def handle_async_request(self, request):
         cfg = _config()
@@ -146,35 +171,26 @@ def _instalar(httpx):
         await request.aread()
         try:
             resp = await original_async(self, hacia_gestor(request, *cfg))
-        except errores_conexion as e:
+        except no_salio as e:
             _regresar(type(e).__name__)
             return await original_async(self, request)
-        except (httpx.ReadTimeout, httpx.PoolTimeout):
-            with _candado:
-                _estado["timeouts"] += 1
-                abrir = _estado["timeouts"] >= TIMEOUTS_SEGUIDOS
-                if abrir:
-                    _estado["timeouts"] = 0
-            if abrir:
-                _regresar("timeouts_seguidos")
+        except sin_respuesta:
+            _sin_respuesta()
             raise
         _estado["timeouts"] = 0
-        if resp.status_code in CAIDA:
-            await resp.aclose()
-            _regresar("gestor_caido", resp.status_code)
-            return await original_async(self, request)
         if resp.status_code < 400:
             _estado["enrutadas"] += 1
             return resp
+        contenido = None
         try:
-            await resp.aread()
+            contenido = await resp.aread()
+        except httpx.HTTPError:
+            pass
         finally:
             await resp.aclose()
-        if _mensaje(resp.content).startswith(PREFIJO):
-            _regresar("error_propio_gestor", resp.status_code)
-            return await original_async(self, request)
-        _estado["enrutadas"] += 1
-        return copia_plana(resp)
+        if _decidir(resp.status_code, contenido):
+            return copia_plana(resp)
+        return await original_async(self, request)
 
     httpx.HTTPTransport.handle_request = handle_request
     httpx.AsyncHTTPTransport.handle_async_request = handle_async_request

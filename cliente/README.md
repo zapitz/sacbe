@@ -7,7 +7,7 @@ Cliente de Anthropic que pasa por el gestor [Sacbé](https://github.com/zapitz/s
 Desde GitHub:
 
 ```bash
-pip install "sacbe @ git+https://github.com/zapitz/sacbe@v0.2.0#subdirectory=cliente"
+pip install "sacbe @ git+https://github.com/zapitz/sacbe@v0.4.0#subdirectory=cliente"
 ```
 
 Necesita Python 3.9 o más nuevo y el SDK `anthropic` 0.40 o más nuevo (probado con 0.42, 0.109, 0.125, 1.11, 2.12 y 2.14). GitHub ya no ofrece Python 3.9 para sus pruebas automáticas, así que 3.9 se probó a mano.
@@ -42,21 +42,32 @@ También puedes pasarlas al crear el cliente: `Anthropic(sacbe_url=..., sacbe_ll
 
 Para código asíncrono, `from sacbe import AsyncAnthropic`.
 
-Todo lo demás es el SDK de siempre: streaming, herramientas, `count_tokens`, lotes, archivos, `with_options()`.
+Todo lo demás es el SDK de siempre: streaming (`create(stream=True)` y `messages.stream()`), herramientas, `count_tokens`, lotes, archivos, `with_options()`.
 
 ## Qué hace por debajo
 
-Solo `POST /v1/messages` y `POST /v1/messages/count_tokens` van al gestor, con la llave `pia_`. Lo demás (lotes, archivos, modelos) sale directo a Anthropic. La regla es la de [docs/conectar-programas.md](../docs/conectar-programas.md):
+Solo `POST /v1/messages` y `POST /v1/messages/count_tokens` van al gestor, con la llave `pia_`. Lo demás (lotes, archivos, modelos) sale directo a Anthropic. La regla es la de [docs/conectar-programas.md](../docs/conectar-programas.md) y vive en el transporte HTTP, así que aplica igual a `create`, `create(stream=True)` y `messages.stream()`:
 
-1. **Pasa a directo** con tu llave de Anthropic si no pudo conectar con el gestor, si el gestor responde 502, 503 o 504, o si responde un error cuyo mensaje empieza con `pasarela-ia:` (por ejemplo, el programa llegó a su tope).
-2. **Se queda 60 s en directo** y después vuelve a probar el gestor.
-3. **Un timeout de lectura no se manda a directo.** La petición pudo llegar a Anthropic y cobrarse. Tres seguidos abren los 60 s de directo.
-4. **Los errores de Anthropic llegan tal cual** (400, 429, 529 y demás).
+1. **Pasa a directo** con tu llave de Anthropic cuando la petición no llegó al gestor (no conectó o no se pudo mandar) o cuando el gestor responde un error que no viene de Anthropic: uno propio, cuyo mensaje empieza con `pasarela-ia:` (por ejemplo, el programa llegó a su tope), o uno de algo en medio, como el `502 Bad Gateway` de tu proxy con el gestor caído (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic).
+2. **Se queda 60 s en directo** y después vuelve a probar el gestor. Si el gestor rechazó tu llave `pia_` (401 con prefijo), se queda **600 s** y escribe una `ALERTA`: revisa `SACBE_LLAVE`.
+3. **Si la petición ya salió y la respuesta no llega, no se manda a directo.** Es un timeout de lectura o una conexión cortada mientras espera (`ReadTimeout`, `ReadError`, `RemoteProtocolError`): el gestor pudo reenviarla a Anthropic y cobrarse. Tres seguidos abren los 60 s de directo.
+4. **Los errores de Anthropic llegan tal cual, con cualquier código** (400, 401, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su código y su JSON de error, sin prefijo: así se distinguen de los del gestor. Un `504 timeout_error` de Anthropic no es una caída del gestor.
 5. **Para conectar con el gestor espera 3 s** como máximo.
 
-Cada cambio a directo se anota en stderr: `sacbe: regreso a conexion directa (motivo=... estado=...)`. Para ver cómo va dentro del programa: `sacbe.estado()`.
+| El gestor contesta | Qué hace |
+|---|---|
+| Nada: no conecta | directo 60 s |
+| `402 pasarela-ia: todas las fuentes están agotadas` | directo 60 s |
+| `401 pasarela-ia: llave interna inválida` | directo 600 s y `ALERTA` |
+| `502 Bad Gateway` (texto del proxy) | directo 60 s |
+| `504 {"error": {"type": "timeout_error", ...}}` (de Anthropic) | tal cual |
+| Se corta mientras espera la respuesta | sube el error |
 
-Los reintentos propios del SDK (`max_retries`, 2 por defecto) siguen funcionando igual que sin Sacbé. Si no quieres que el SDK repita un timeout, crea el cliente con `max_retries=0`.
+Cada cambio a directo se anota en stderr: `sacbe: regreso a conexion directa (motivo=... estado=...)`. Para ver cómo va dentro del programa: `sacbe.estado()`, con `enrutadas`, `regresos`, `en_directo`, `timeouts_seguidos`, `llave_rechazada` (más de 0 es un error de configuración) y el `ultimo_motivo` y `ultimo_estado` del último cambio.
+
+Los reintentos propios del SDK (`max_retries`, 2 por defecto) siguen funcionando igual que sin Sacbé: un timeout o una conexión cortada se repiten por el gestor, nunca directo. Eso también cubre el caso común de una conexión inactiva que el gestor ya había cerrado. Si no quieres que el SDK repita nada que pudo cobrarse, crea el cliente con `max_retries=0`.
+
+Hay dos casos que no se pueden separar desde el programa: si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto; y el gestor contesta `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En los dos el programa pasa a directo y esa petición se puede pagar dos veces.
 
 ## Casos especiales
 
