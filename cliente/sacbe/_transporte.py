@@ -13,12 +13,20 @@ api.anthropic.com; todo lo demás pasa sin tocar. La regla es la de docs/conecta
      o el 524 de Cloudflare: llegó al gestor y no contestó a tiempo) no se repite en directo: el gestor pudo
      reenviarla a Anthropic y cobrarse. El error sube al programa y tres seguidos abren el enfriamiento. Los
      reintentos propios del SDK (max_retries) deciden si se repite.
-  4. Los errores que vienen de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
-  5. La conexión al gestor tiene CONEXION_S para conectar.
+  4. Los errores que vienen de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código,
+     salvo dos que dicen que el gestor no pudo cobrar y pasan a directo con el enfriamiento normal: un 401 (Anthropic
+     rechazó la llave de una organización del gestor, por ejemplo revocada) y la falta de saldo (todas las
+     organizaciones del gestor la rechazaron por saldo y el gestor reenvió el error de la última: 402, o 400, 403 o
+     429 con error.type billing_error o un mensaje de saldo de Anthropic). En los dos no se cobró nada.
+  5. Un error cuyo error.message empieza con «Sacbé (pasarela-ia):» es del gestor y no se repite (Anthropic pudo
+     cobrarla, o un archivo o lote vive en una organización donde el programa no gasta): sale tal cual, con cualquier
+     código, aunque sea 401 o 402. Lleva x-should-retry: false para que el SDK tampoco la repita.
+  6. La conexión al gestor tiene CONEXION_S para conectar.
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 import time
@@ -26,6 +34,11 @@ import time
 HOST = "api.anthropic.com"
 RUTAS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
 PREFIJO = "pasarela-ia:"
+NO_REPETIR = "Sacbé (pasarela-ia):"   # errores deliberados del gestor que no se repiten: salen tal cual
+# Los mensajes con que Anthropic avisa la falta de saldo. Debe ir igual que PATRON_SALDO en pasarela/orden.py (el
+# gestor lo usa para pasar a la siguiente organización); el cliente no puede importar el servidor.
+PATRON_SALDO = re.compile(r"\s*(your credit balance is too low|you have reached your specified (workspace )?api usage limit"
+                          r"|your organization has reached its (spend|usage) limit)", re.I)
 CONEXION_S = 3.0
 ENFRIAMIENTO_S = 60.0
 ENFRIAMIENTO_LLAVE_S = 600.0
@@ -123,17 +136,41 @@ def error_de(contenido: bytes | None) -> dict | None:
     return None
 
 
-def decidir(estado_http: int, contenido: bytes | None) -> str:
-    """Qué hacer con una respuesta de error (>= 400) del gestor: DIRECTO, LLAVE, TAL_CUAL o SIN_RESPUESTA.
-    Solo lo que contesta Anthropic sale tal cual: el gestor lo reenvía con su código y su JSON, sin prefijo. Un error
-    con prefijo es del gestor y uno sin la forma de Anthropic es de algo en medio (proxy, CDN, el gestor roto), salvo
-    el 524 de Cloudflare: la petición sí llegó al gestor y pudo cobrarse, así que se trata como un timeout."""
+def es_falta_de_saldo(estado_http: int, e: dict) -> bool:
+    """La misma prueba que es_falta_de_saldo en pasarela/orden.py, sobre un error que ya tiene la forma de Anthropic."""
+    if estado_http == 402:
+        return True
+    if estado_http not in (400, 403, 429):
+        return False
+    return e["type"] == "billing_error" or bool(PATRON_SALDO.match(e["message"]))
+
+
+def decidir_con_motivo(estado_http: int, contenido: bytes | None) -> tuple[str, str | None]:
+    """decidir() y, si pasa a directo, el motivo que se anota: gestor_caido, error_propio_gestor, cuenta_rechazada o
+    sin_saldo (llave_rechazada con LLAVE)."""
     e = error_de(contenido)
     if e is None:
-        return SIN_RESPUESTA if estado_http in TIMEOUT_EN_MEDIO else DIRECTO
+        return (SIN_RESPUESTA, None) if estado_http in TIMEOUT_EN_MEDIO else (DIRECTO, "gestor_caido")
     if e["message"].startswith(PREFIJO):
-        return LLAVE if estado_http == 401 else DIRECTO
-    return TAL_CUAL
+        return (LLAVE, "llave_rechazada") if estado_http == 401 else (DIRECTO, "error_propio_gestor")
+    if e["message"].startswith(NO_REPETIR):
+        return TAL_CUAL, None
+    if estado_http == 401:
+        return DIRECTO, "cuenta_rechazada"
+    if es_falta_de_saldo(estado_http, e):
+        return DIRECTO, "sin_saldo"
+    return TAL_CUAL, None
+
+
+def decidir(estado_http: int, contenido: bytes | None) -> str:
+    """Qué hacer con una respuesta de error (>= 400) del gestor: DIRECTO, LLAVE, TAL_CUAL o SIN_RESPUESTA.
+    Lo que contesta Anthropic sale tal cual: el gestor lo reenvía con su código y su JSON, sin prefijo. Un error con
+    prefijo es del gestor y uno sin la forma de Anthropic es de algo en medio (proxy, CDN, el gestor roto), salvo el
+    524 de Cloudflare: la petición sí llegó al gestor y pudo cobrarse, así que se trata como un timeout. De lo que
+    reenvía de Anthropic, un 401 (llave de una organización del gestor rechazada) y la falta de saldo (todas sus
+    organizaciones sin saldo) pasan a directo: el gestor no pudo cobrar. Un mensaje que empieza con «Sacbé
+    (pasarela-ia):» es un error deliberado del gestor que no se repite y sale tal cual, con cualquier código."""
+    return decidir_con_motivo(estado_http, contenido)[0]
 
 
 _clases: dict[str, tuple] = {}
@@ -179,11 +216,10 @@ def clases(lib):
         def _decision(self, resp, contenido) -> str:
             """Aplica la decisión al estado. contenido None: el cuerpo del error no se pudo leer (cuenta como algo en
             medio, igual que un cuerpo vacío)."""
-            que = decidir(resp.status_code, contenido)
+            que, motivo = decidir_con_motivo(resp.status_code, contenido)
             if que == LLAVE:
                 self.estado.llave_mala(resp.status_code)
             elif que == DIRECTO:
-                motivo = "error_propio_gestor" if error_de(contenido) else "gestor_caido"
                 self.estado.regresar(motivo, resp.status_code)
             elif que == SIN_RESPUESTA:
                 self.estado.timeout()

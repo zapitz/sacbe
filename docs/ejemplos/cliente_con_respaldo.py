@@ -9,7 +9,11 @@ directo a api.anthropic.com, con la llave de Anthropic del programa. La regla es
     ENFRIAMIENTO_S en directo; ENFRIAMIENTO_LLAVE_S si el gestor rechazó la llave pia_ (401 con prefijo).
   - Si la petición ya salió y la respuesta no llega (timeout de lectura, conexión cortada o el 524 de Cloudflare),
     nunca se repite: pudo llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
-  - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
+  - También pasa a directo, con ENFRIAMIENTO_S, cuando el gestor no pudo cobrar y reenvía el error de Anthropic
+    sin prefijo: un 401 (Anthropic rechazó la llave de una organización del gestor) o la falta de saldo (todas sus
+    organizaciones la rechazaron por saldo). En los dos no se cobró nada.
+  - Los demás errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código. Uno
+    cuyo error.message empieza con «Sacbé (pasarela-ia):» es del gestor y no se repite: también sale tal cual.
   - El cliente del gestor tiene max_retries=0 y 3 s para conectar.
 
 Uso:
@@ -19,6 +23,7 @@ Uso:
         texto = "".join(s.text_stream)
 """
 import os
+import re
 import sys
 import threading
 import time
@@ -26,6 +31,10 @@ import time
 import anthropic
 
 PREFIJO = "pasarela-ia:"
+NO_REPETIR = "Sacbé (pasarela-ia):"   # errores deliberados del gestor que no se repiten: salen tal cual
+# Los mensajes con que Anthropic avisa la falta de saldo (los mismos que usa el gestor en pasarela/orden.py).
+PATRON_SALDO = re.compile(r"\s*(your credit balance is too low|you have reached your specified (workspace )?api usage limit"
+                          r"|your organization has reached its (spend|usage) limit)", re.I)
 ENFRIAMIENTO_S = 60.0
 ENFRIAMIENTO_LLAVE_S = 600.0
 TIMEOUTS_SEGUIDOS = 3
@@ -43,6 +52,18 @@ def _error(e: anthropic.APIStatusError):
     if isinstance(detalle, dict) and isinstance(detalle.get("type"), str) and isinstance(detalle.get("message"), str):
         return detalle
     return None
+
+
+def _sin_cobrar(status: int, detalle: dict) -> bool:
+    """Un error de Anthropic sin prefijo que dice que el gestor no pudo cobrar: Anthropic rechazó la llave de una de
+    sus organizaciones (401) o todas se quedaron sin saldo (402, o 400, 403 o 429 con billing_error o un mensaje de
+    saldo). «Sacbé (pasarela-ia):» le gana: es un error del gestor que no se repite."""
+    if detalle["message"].startswith(NO_REPETIR):
+        return False
+    if status in (401, 402):
+        return True
+    return status in (400, 403, 429) and (detalle["type"] == "billing_error"
+                                          or bool(PATRON_SALDO.match(detalle["message"])))
 
 
 def _abrir(resultado):
@@ -97,6 +118,9 @@ class ClienteConRespaldo:
         except anthropic.APIStatusError as e:
             detalle = _error(e)
             if detalle is not None and not detalle["message"].startswith(PREFIJO):
+                if _sin_cobrar(e.status_code, detalle):
+                    self._regresar()              # el gestor no pudo cobrar: directo, sin pagar dos veces
+                    return _abrir(fn(self.directo))
                 with self._candado:
                     self._timeouts = 0
                 raise                             # error de Anthropic: tal cual

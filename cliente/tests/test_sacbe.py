@@ -1,7 +1,10 @@
 """Pruebas del cliente `sacbe` con el SDK oficial de anthropic y una red falsa (sin internet)."""
 
+import ast
 import asyncio
 import json
+import pathlib
+import re
 import sys
 
 import anthropic
@@ -42,12 +45,22 @@ def del_gestor(tipo, mensaje):
     return {"type": "error", "error": {"type": tipo, "message": "pasarela-ia: " + mensaje}}
 
 
+def deliberado(tipo, mensaje):
+    """Un error del gestor que no se repite: sin el prefijo «pasarela-ia:» y con «Sacbé (pasarela-ia):» al inicio."""
+    return {"type": "error", "error": {"type": tipo, "message": "Sacbé (pasarela-ia): " + mensaje}}
+
+
+SALDO = ("Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or "
+         "purchase credits.")
+NO_REPETIR = {"x-should-retry": "false"}
+
+
 class Red:
     """Decide qué contesta el gestor y anota cada petición: (host, ruta, llave)."""
 
     def __init__(self, gestor):
-        # (estado, cuerpo): un dict sale como JSON y bytes tal cual; o el nombre de una excepción de la librería;
-        # o una lista de esas cosas, una por petición al gestor.
+        # (estado, cuerpo) o (estado, cuerpo, cabeceras): un dict sale como JSON y bytes tal cual; o el nombre de una
+        # excepción de la librería; o una lista de esas cosas, una por petición al gestor.
         self.gestor = gestor
         self.pedidas = []
 
@@ -64,10 +77,11 @@ class Red:
         gestor = self.gestor.pop(0) if isinstance(self.gestor, list) else self.gestor
         if isinstance(gestor, str):
             raise getattr(LIB, gestor)("falla de prueba", request=request)
-        estado, cuerpo = gestor
+        estado, cuerpo, *resto = gestor
+        cabeceras = resto[0] if resto else None
         if isinstance(cuerpo, bytes):
-            return LIB.Response(estado, content=cuerpo)
-        return LIB.Response(estado, json=cuerpo)
+            return LIB.Response(estado, content=cuerpo, headers=cabeceras)
+        return LIB.Response(estado, json=cuerpo, headers=cabeceras)
 
     def hosts(self):
         return [p[0] for p in self.pedidas]
@@ -137,7 +151,6 @@ def test_regresa_directo_con_la_llave_de_anthropic_y_se_queda(gestor):
     (502, "api_error", anthropic.InternalServerError),
     (500, "api_error", anthropic.InternalServerError),
     (529, "overloaded_error", anthropic.APIStatusError),   # la clase exacta del 529 cambia entre versiones del SDK
-    (401, "authentication_error", anthropic.AuthenticationError),
     (400, "invalid_request_error", anthropic.BadRequestError),
 ])
 def test_un_error_de_anthropic_con_cualquier_codigo_sale_tal_cual(estado_http, tipo, clase):
@@ -147,6 +160,69 @@ def test_un_error_de_anthropic_con_cualquier_codigo_sale_tal_cual(estado_http, t
         crear(cliente(red))
     assert e.value.status_code == estado_http and "Request timed out" in str(e.value)
     assert red.hosts() == ["gestor.prueba"]
+    assert sacbe.estado(GESTOR)["regresos"] == 0 and not sacbe.estado(GESTOR)["en_directo"]
+
+
+@pytest.mark.parametrize("estado_http,tipo,mensaje,clase", [
+    (400, "invalid_request_error", "prompt is too long: 250000 tokens > 200000 maximum", anthropic.BadRequestError),
+    (429, "rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit",
+     anthropic.RateLimitError),
+    (400, "invalid_request_error", "billing: Extra inputs are not permitted", anthropic.BadRequestError),
+])
+def test_un_error_de_anthropic_que_no_es_de_saldo_sale_tal_cual(estado_http, tipo, mensaje, clase):
+    red = Red((estado_http, de_anthropic(tipo, mensaje)))
+    with pytest.raises(clase) as e:
+        crear(cliente(red))
+    assert e.value.status_code == estado_http and red.hosts() == ["gestor.prueba"]
+    assert sacbe.estado(GESTOR)["regresos"] == 0 and not sacbe.estado(GESTOR)["en_directo"]
+
+
+@pytest.mark.parametrize("estado_http,cuerpo,motivo", [
+    # Anthropic rechazó la llave de la organización del gestor (revocada): no se cobró nada
+    (401, de_anthropic("authentication_error", "invalid x-api-key"), "cuenta_rechazada"),
+    # todas las organizaciones del gestor rechazaron por saldo y el gestor reenvió el error de la última
+    (400, de_anthropic("invalid_request_error", SALDO), "sin_saldo"),
+    (402, de_anthropic("billing_error", "This organization has no credit."), "sin_saldo"),
+    (429, de_anthropic("billing_error", "billing problem"), "sin_saldo"),
+    (403, de_anthropic("permission_error", "Your organization has reached its spend limit."), "sin_saldo"),
+    (400, de_anthropic("invalid_request_error", "  you have reached your specified workspace API usage limits"),
+     "sin_saldo"),
+])
+def test_sin_saldo_o_cuenta_rechazada_en_el_gestor_va_directo(monkeypatch, estado_http, cuerpo, motivo, capsys):
+    """Si el gestor no puede cobrar (todas sus cuentas sin saldo, o Anthropic le revocó una llave), el programa pasa
+    solo a su llave directa, con el enfriamiento normal."""
+    ahora = [1000.0]
+    monkeypatch.setattr(_transporte.time, "monotonic", lambda: ahora[0])
+    red = Red((estado_http, cuerpo))
+    c = cliente(red)
+    assert crear(c).id == "msg_directo"
+    assert red.pedidas[-1][:2] == ("api.anthropic.com", "/v1/messages") and "sk-directa" in red.pedidas[-1][2]
+    e = sacbe.estado(GESTOR)
+    assert e["regresos"] == 1 and e["llave_rechazada"] == 0 and e["en_directo"]
+    assert e["ultimo_motivo"] == motivo and e["ultimo_estado"] == estado_http
+    err = capsys.readouterr().err
+    assert f"motivo={motivo}" in err and "ALERTA" not in err
+    crear(c)
+    assert red.hosts().count("gestor.prueba") == 1          # enfriamiento: ya no prueba el gestor
+    ahora[0] += sacbe.ENFRIAMIENTO_S + 1
+    crear(c)
+    assert red.hosts().count("gestor.prueba") == 2          # a los 60 s vuelve a probar
+
+
+@pytest.mark.parametrize("estado_http,tipo,clase", [
+    (402, "billing_error", anthropic.APIStatusError),
+    (500, "api_error", anthropic.InternalServerError),
+    (401, "authentication_error", anthropic.AuthenticationError),
+])
+def test_un_error_deliberado_del_gestor_sale_tal_cual_y_no_se_repite(estado_http, tipo, clase):
+    """«Sacbé (pasarela-ia):» marca los errores que el gestor no quiere que se repitan (Anthropic pudo cobrar, o un
+    objeto fijado vive en una organización donde el programa no gasta): le ganan a la regla del 401 y la de saldo."""
+    red = Red((estado_http, deliberado(tipo, "esto no se repite solo"), NO_REPETIR))
+    c = sacbe.Anthropic(sacbe_url=GESTOR, sacbe_llave="pia_prueba", transporte=LIB.MockTransport(red))
+    with pytest.raises(clase) as e:
+        crear(c)                                            # con los reintentos del SDK (2 por defecto)
+    assert e.value.status_code == estado_http and "Sacbé (pasarela-ia): esto no se repite solo" in str(e.value)
+    assert red.hosts() == ["gestor.prueba"]                 # ni directo ni reintento del SDK
     assert sacbe.estado(GESTOR)["regresos"] == 0 and not sacbe.estado(GESTOR)["en_directo"]
 
 
@@ -254,7 +330,8 @@ def test_streaming_pasa_por_el_gestor():
         assert "".join(s.text_stream) == "hola gestor"
 
 
-@pytest.mark.parametrize("gestor", ["ConnectError", (502, b"Bad Gateway"), (503, del_gestor("api_error", "x"))])
+@pytest.mark.parametrize("gestor", ["ConnectError", (502, b"Bad Gateway"), (503, del_gestor("api_error", "x")),
+                                    (400, de_anthropic("invalid_request_error", SALDO))])
 def test_messages_stream_tambien_regresa_a_directo(gestor):
     """messages.stream() hace la petición al entrar al with; la regla vive en el transporte, así que también aplica."""
     red = Red(gestor)
@@ -334,12 +411,58 @@ def test_asincrono_respeta_los_errores_de_anthropic_y_los_cortes():
     assert red.hosts() == ["gestor.prueba", "gestor.prueba"] and sacbe.estado(GESTOR)["regresos"] == 0
 
 
+@pytest.mark.parametrize("gestor,motivo", [
+    ((401, de_anthropic("authentication_error", "invalid x-api-key")), "cuenta_rechazada"),
+    ((400, de_anthropic("invalid_request_error", SALDO)), "sin_saldo"),
+    ((402, de_anthropic("billing_error", "sin saldo")), "sin_saldo"),
+])
+def test_asincrono_sin_saldo_o_cuenta_rechazada_va_directo(gestor, motivo):
+    red = Red(gestor)
+
+    async def go():
+        c = sacbe.AsyncAnthropic(sacbe_url=GESTOR, sacbe_llave="pia_prueba", transporte=LIB.MockTransport(red),
+                                 max_retries=0)
+        return await c.messages.create(model="claude-haiku-4-5", max_tokens=5,
+                                       messages=[{"role": "user", "content": "hola"}])
+
+    assert asyncio.run(go()).id == "msg_directo"
+    assert red.hosts() == ["gestor.prueba", "api.anthropic.com"] and "sk-directa" in red.pedidas[-1][2]
+    assert sacbe.estado(GESTOR)["ultimo_motivo"] == motivo and sacbe.estado(GESTOR)["regresos"] == 1
+
+
+def test_asincrono_un_error_deliberado_sale_tal_cual():
+    red = Red([(402, deliberado("billing_error", "objeto fijado"), NO_REPETIR),
+               (500, deliberado("api_error", "Anthropic pudo cobrar"), NO_REPETIR)])
+
+    async def go():
+        c = sacbe.AsyncAnthropic(sacbe_url=GESTOR, sacbe_llave="pia_prueba", transporte=LIB.MockTransport(red))
+        for estado_http in (402, 500):
+            with pytest.raises(anthropic.APIStatusError) as e:
+                await c.messages.create(model="claude-haiku-4-5", max_tokens=5,
+                                        messages=[{"role": "user", "content": "hola"}])
+            assert e.value.status_code == estado_http
+
+    asyncio.run(go())
+    assert red.hosts() == ["gestor.prueba", "gestor.prueba"] and sacbe.estado(GESTOR)["regresos"] == 0
+
+
 @pytest.mark.parametrize("estado_http,cuerpo,que", [
     (504, b'{"type":"error","error":{"type":"timeout_error","message":"Request timed out"}}', "tal_cual"),
-    (402, b'{"type":"error","error":{"type":"billing_error","message":"Este proyecto no puede gastar en la cuenta pagada."}}', "tal_cual"),
+    (402, b'{"type":"error","error":{"type":"billing_error","message":"Sacb\xc3\xa9 (pasarela-ia): el archivo vive en una organizaci\xc3\xb3n con tarjeta."}}', "tal_cual"),
+    (500, b'{"type":"error","error":{"type":"api_error","message":"Sacb\\u00e9 (pasarela-ia): Anthropic pudo cobrarla."}}', "tal_cual"),
+    (401, b'{"type":"error","error":{"type":"authentication_error","message":"Sacb\xc3\xa9 (pasarela-ia): x"}}', "tal_cual"),
     (429, b'{"type":"error","error":{"type":"rate_limit_error","message":"pasarela-ia: tope"}}', "directo"),
     (401, b'{"type":"error","error":{"type":"authentication_error","message":"pasarela-ia: llave interna inv\xc3\xa1lida"}}', "llave"),
-    (401, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', "tal_cual"),
+    (401, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', "directo"),
+    (400, b'{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}', "directo"),
+    (402, b'{"type":"error","error":{"type":"billing_error","message":"This organization has no credit."}}', "directo"),
+    (429, b'{"type":"error","error":{"type":"billing_error","message":"x"}}', "directo"),
+    (403, b'{"type":"error","error":{"type":"permission_error","message":"Your organization has reached its usage limit"}}', "directo"),
+    (500, b'{"type":"error","error":{"type":"api_error","message":"Your credit balance is too low"}}', "tal_cual"),
+    (400, b'{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}', "tal_cual"),
+    (400, b'{"type":"error","error":{"type":"invalid_request_error","message":"billing: Extra inputs are not permitted"}}', "tal_cual"),
+    (429, b'{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}', "tal_cual"),
+    (529, b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', "tal_cual"),
     (502, b"Bad Gateway", "directo"),
     (503, b"", "directo"),
     (502, None, "directo"),
@@ -351,3 +474,14 @@ def test_asincrono_respeta_los_errores_de_anthropic_y_los_cortes():
 ])
 def test_decidir(estado_http, cuerpo, que):
     assert sacbe.decidir(estado_http, cuerpo) == que
+
+
+def test_el_patron_de_saldo_es_el_del_gestor():
+    """El cliente no puede importar el servidor: copia PATRON_SALDO de pasarela/orden.py y debe ir igual."""
+    orden = pathlib.Path(__file__).resolve().parents[2] / "pasarela" / "orden.py"
+    if not orden.exists():
+        pytest.skip("sin el código del gestor junto al cliente")
+    m = re.search(r"^PATRON_SALDO = re\.compile\((.*?), re\.I\)$", orden.read_text(encoding="utf-8"), re.S | re.M)
+    assert m is not None
+    assert _transporte.PATRON_SALDO.pattern == ast.literal_eval("(" + m.group(1) + ")")
+    assert _transporte.PATRON_SALDO.flags & re.I

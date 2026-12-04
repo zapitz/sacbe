@@ -105,11 +105,12 @@ def test_extra_no_gasta_en_la_pagada_por_un_archivo_fijado(cliente, llaves, fals
     n = len(falso.recibidas)
     cuerpo = {**MSG, "messages": [{"role": "user", "content": [
         {"type": "document", "source": {"type": "file", "file_id": "file_abc"}}]}]}
-    esperado = {"type": "error", "error": {"type": "billing_error",
-                                           "message": "Este proyecto no puede gastar en la cuenta pagada."}}
     for ruta, datos in (("v1/messages", cuerpo), ("v1/messages/batches", {"requests": [{"custom_id": "a", "params": cuerpo}]})):
         r = cliente.post(f"/anthropic/{ruta}", json=datos, headers=prod(llaves))
-        assert r.status_code == 402 and r.json() == esperado
+        assert r.status_code == 402 and r.json()["error"]["type"] == "billing_error"
+        assert r.json()["error"]["message"].startswith("Sacbé (pasarela-ia): el archivo o lote de esta petición vive "
+                                                       "en una organización con tarjeta")
+        assert r.headers["x-should-retry"] == "false"
     assert len(falso.recibidas) == n
     falso.respuestas["*"] = responde(200, {"input_tokens": 9})       # contar tokens no gasta: sigue pasando
     assert cliente.post("/anthropic/v1/messages/count_tokens", json=cuerpo, headers=prod(llaves)).status_code == 200

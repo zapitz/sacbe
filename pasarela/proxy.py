@@ -50,8 +50,14 @@ REGISTRAR = {"v1/messages"}
 ESPERA_FIJADA_S = 5                                  # tope para saber a qué cuenta va un objeto; después, 503
 ESPERA_USO_S = 5                                     # tope para leer el uso del mes (GET /v1/uso); después, 503
 GASTAN = {"v1/messages", "v1/messages/batches"}      # los POST que cobran tokens (no count_tokens ni cancel)
-SIN_PAGADA = {"type": "error", "error": {"type": "billing_error",
-                                         "message": "Este proyecto no puede gastar en la cuenta pagada."}}
+# Un objeto fijado que vive en una organización con tarjeta no abre la tarjeta a un programa extra. Sin el prefijo
+# «pasarela-ia:» y sin reintento: con el prefijo, el cliente la repetiría en directo con su propia llave, y si esa
+# llave es de la misma organización el cobro caería en la tarjeta. «Sacbé (pasarela-ia):» le dice al cliente que
+# sale tal cual.
+SIN_PAGADA = {"type": "error", "error": {"type": "billing_error", "message": (
+    "Sacbé (pasarela-ia): el archivo o lote de esta petición vive en una organización con tarjeta y este proyecto no "
+    "gasta ahí; súbelo otra vez por el gestor para que quede en una organización sin tarjeta. No se repite sola.")}}
+NO_REPETIR = {"x-should-retry": "false"}             # los SDK de Anthropic no reintentan una respuesta con esto
 TOPE_PENDIENTES = 2000                               # escrituras de fondo esperando a la base; más, y se descartan
 AVISO_DESCARTE_S = 60                                # un aviso de fila descartada por minuto, a lo más
 TOPE_JSON = 32 * 1024 * 1024                         # cuerpo de cualquier ruta salvo subir archivos
@@ -511,7 +517,7 @@ async def atender(request: Request, estado, proyecto, ruta: str):
         if tipo is None:
             return error(404, "not_found_error", f"la cuenta {fijada} ya no está configurada")
         if tipo == "pagado" and proyecto.clase != "produccion" and request.method == "POST" and ruta in GASTAN:
-            return JSONResponse(SIN_PAGADA, status_code=402)     # un objeto fijado no abre la tarjeta
+            return JSONResponse(SIN_PAGADA, status_code=402, headers=NO_REPETIR)   # un objeto fijado no abre la tarjeta
         candidatas = [Candidata(fijada, tipo)]
     else:
         try:

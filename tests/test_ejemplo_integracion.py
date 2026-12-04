@@ -138,7 +138,7 @@ def test_llave_pia_rechazada_pasa_a_directo_con_enfriamiento_largo(capsys):
     (504, "timeout_error", anthropic.InternalServerError),
     (503, "api_error", anthropic.InternalServerError),
     (529, "overloaded_error", anthropic.APIStatusError),   # la clase exacta del 529 cambia entre versiones del SDK
-    (401, "authentication_error", anthropic.AuthenticationError),
+    (400, "invalid_request_error", anthropic.BadRequestError),
 ])
 def test_un_error_de_anthropic_con_cualquier_codigo_no_pasa_a_directo(status, tipo, clase):
     gestor = Lado(error_json(status, tipo, "de Anthropic"))
@@ -146,6 +146,56 @@ def test_un_error_de_anthropic_con_cualquier_codigo_no_pasa_a_directo(status, ti
     with pytest.raises(clase):
         pedir(cliente)
     assert directo.recibidas == [] and not cliente.en_directo()
+
+
+SALDO = ("Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or "
+         "purchase credits.")
+
+
+@pytest.mark.parametrize("responder", [
+    # Anthropic rechazó la llave de la organización del gestor (revocada): no se cobró nada
+    error_json(401, "authentication_error", "invalid x-api-key"),
+    # todas las organizaciones del gestor rechazaron por saldo y el gestor reenvió el error de la última
+    error_json(400, "invalid_request_error", SALDO),
+    error_json(402, "billing_error", "This organization has no credit."),
+    error_json(429, "billing_error", "billing problem"),
+    error_json(403, "permission_error", "Your organization has reached its spend limit."),
+])
+def test_sin_saldo_o_cuenta_rechazada_en_el_gestor_pasa_a_directo(responder, capsys):
+    gestor = Lado(responder)
+    mod, cliente, reloj, directo = armar(gestor)
+    assert pedir(cliente).id == "msg_1" and len(directo.recibidas) == 1
+    assert llave(directo.recibidas[0]) == LLAVE_DIRECTA and "ALERTA" not in capsys.readouterr().err
+    reloj.t += mod.ENFRIAMIENTO_S - 1
+    pedir(cliente)
+    assert len(gestor.recibidas) == 1 and len(directo.recibidas) == 2        # sigue en directo
+    reloj.t += 2
+    pedir(cliente)
+    assert len(gestor.recibidas) == 2                                         # enfriamiento normal: 60 s
+
+
+@pytest.mark.parametrize("responder", [
+    error_json(400, "invalid_request_error", "prompt is too long: 250000 tokens > 200000 maximum"),
+    error_json(400, "invalid_request_error", "billing: Extra inputs are not permitted"),
+    error_json(500, "api_error", "Your credit balance is too low"),
+])
+def test_un_error_de_anthropic_que_no_es_de_saldo_no_pasa_a_directo(responder):
+    gestor = Lado(responder)
+    _, cliente, _, directo = armar(gestor)
+    with pytest.raises(anthropic.APIStatusError):
+        pedir(cliente)
+    assert directo.recibidas == [] and not cliente.en_directo()
+
+
+@pytest.mark.parametrize("status,tipo", [(402, "billing_error"), (500, "api_error"), (401, "authentication_error")])
+def test_un_error_deliberado_del_gestor_no_pasa_a_directo(status, tipo):
+    """«Sacbé (pasarela-ia):» le gana a la regla del 401 y a la de saldo: el gestor no quiere que se repita."""
+    gestor = Lado(error_json(status, tipo, "Sacbé (pasarela-ia): esto no se repite solo"))
+    _, cliente, _, directo = armar(gestor)
+    with pytest.raises(anthropic.APIStatusError) as e:
+        pedir(cliente)
+    assert e.value.status_code == status and "Sacbé (pasarela-ia): esto no se repite solo" in str(e.value)
+    assert directo.recibidas == [] and len(gestor.recibidas) == 1 and not cliente.en_directo()
 
 
 def test_error_de_anthropic_se_devuelve_tal_cual():

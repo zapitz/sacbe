@@ -12,7 +12,14 @@ programa:
     ConnectTimeout, WriteError, WriteTimeout) o si el gestor responde un error que no viene de Anthropic: uno
     propio (error.message empieza con «pasarela-ia:») o uno de algo en medio (vacío, HTML, texto o JSON sin la
     forma de error de Anthropic). Luego 60 s directo; 600 s y una ALERTA si el gestor rechazó la llave (401).
-  - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
+  - También regresa a directo, 60 s, cuando el gestor no pudo cobrar y reenvía el error de Anthropic sin prefijo:
+    un 401 (Anthropic rechazó la llave de una organización del gestor, por ejemplo revocada) o la falta de saldo
+    (todas sus organizaciones la rechazaron por saldo: 402, o 400, 403 o 429 con billing_error o un mensaje de
+    saldo de Anthropic). En los dos no se cobró nada.
+  - Los demás errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
+  - Un error cuyo error.message empieza con «Sacbé (pasarela-ia):» es del gestor y no se repite (Anthropic pudo
+    cobrarla, o un archivo o lote vive en una organización donde el programa no gasta): sale tal cual, con
+    cualquier código, aunque sea 401 o 402.
   - Si la petición ya salió y no hay respuesta (ReadTimeout, ReadError, RemoteProtocolError, o el 524 de
     Cloudflare) NO se repite en directo (pagaría dos veces); 3 seguidos abren el enfriamiento.
 Para quitarla: borrar PYTHONPATH y el montaje del compose y recrear el contenedor.
@@ -21,6 +28,7 @@ Para quitarla: borrar PYTHONPATH y el montaje del compose y recrear el contenedo
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -30,6 +38,11 @@ _log = logging.getLogger("pasarela_ia")
 HOST = "api.anthropic.com"
 RUTAS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
 PREFIJO = "pasarela-ia:"
+NO_REPETIR = "Sacbé (pasarela-ia):"   # errores deliberados del gestor que no se repiten: salen tal cual
+# Los mensajes con que Anthropic avisa la falta de saldo. Debe ir igual que PATRON_SALDO en pasarela/orden.py (el
+# gestor lo usa para pasar a la siguiente organización); este archivo no puede importar el servidor.
+PATRON_SALDO = re.compile(r"\s*(your credit balance is too low|you have reached your specified (workspace )?api usage limit"
+                          r"|your organization has reached its (spend|usage) limit)", re.I)
 CONEXION_S = 3.0
 ENFRIAMIENTO_S = 60.0
 ENFRIAMIENTO_LLAVE_S = 600.0
@@ -78,12 +91,38 @@ def _error(contenido):
     return None
 
 
+def _falta_de_saldo(estado_http, e):
+    """La misma prueba que es_falta_de_saldo en pasarela/orden.py, sobre un error que ya tiene la forma de Anthropic."""
+    if estado_http == 402:
+        return True
+    if estado_http not in (400, 403, 429):
+        return False
+    return e["type"] == "billing_error" or bool(PATRON_SALDO.match(e["message"]))
+
+
+def _sin_cobrar(estado_http, e):
+    """Por qué el gestor no pudo cobrar un error de Anthropic sin prefijo (cuenta_rechazada o sin_saldo), o None si
+    es un error de la petición y sale tal cual. «Sacbé (pasarela-ia):» le gana a todo: el gestor no quiere que se
+    repita."""
+    if e["message"].startswith(NO_REPETIR):
+        return None
+    if estado_http == 401:
+        return "cuenta_rechazada"
+    if _falta_de_saldo(estado_http, e):
+        return "sin_saldo"
+    return None
+
+
 def _decidir(estado_http, contenido):
     """True si la respuesta de error se devuelve tal cual (es de Anthropic); False si se repite en directo."""
     e = _error(contenido)
     if e is not None and not e["message"].startswith(PREFIJO):
-        _bien()
-        return True
+        motivo = _sin_cobrar(estado_http, e)
+        if motivo is None:
+            _bien()
+            return True
+        _regresar(motivo, estado_http)
+        return False
     if e is None and estado_http in TIMEOUT_EN_MEDIO:
         _sin_respuesta()
         return True
@@ -226,7 +265,6 @@ def _cliente_de_anthropic():
             fuente = f.read()
     except OSError:
         return "desconocida"
-    import re
     nombres = re.findall(r"^\s*(?:import|from)\s+(httpx\w*)\b", fuente, re.M)
     return nombres[0] if nombres else "desconocida"
 

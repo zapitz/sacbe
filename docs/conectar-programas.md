@@ -92,9 +92,9 @@ Tienen la misma forma que los de Anthropic y el `error.message` siempre empieza 
 | 502 | `api_error` | El gestor no pudo hablar con Anthropic o no pudo leer su respuesta. |
 | 503 | `api_error` | El gestor todavía no carga proyectos o modelos, la base no contesta, o todas las conexiones hacia Anthropic están ocupadas. |
 
-Hay una excepción: el 402 `billing_error` con el mensaje `Este proyecto no puede gastar en la cuenta pagada.` no lleva el prefijo. Sale cuando un programa `extra` usa un lote o archivo que nació en una organización con tarjeta. Como no lleva prefijo, el cliente no pasa a directo y no gasta por su cuenta lo que el gestor le negó.
+Hay una excepción: un error del gestor que no se debe repetir no lleva el prefijo. Su mensaje empieza con `Sacbé (pasarela-ia):` y lleva la cabecera `x-should-retry: false`, para que el SDK tampoco lo reintente. Es el 402 `billing_error` que sale cuando un programa `extra` usa un lote o archivo que nació en una organización con tarjeta. Como no lleva prefijo, el cliente no pasa a directo y no gasta por su cuenta lo que el gestor le negó.
 
-Cuando Anthropic contesta que una organización no tiene saldo (`billing_error`, o un mensaje que empieza con `Your credit balance is too low`, `You have reached your specified API usage limit` o `Your organization has reached its spend limit`), el gestor prueba la siguiente organización de la lista. Si otra la acepta, las que la rechazaron quedan marcadas como agotadas. Si todas rechazan la misma petición, el error de Anthropic sale tal cual y solo se marcan las que según la última foto ya no tenían saldo (o tienen tarjeta): si la foto dice que tienen, el problema es esa petición y no la organización, y marcarlas dejaría a todos los programas en 402. Solo los `POST` que gastan (`/v1/messages` y `/v1/messages/batches`) marcan organizaciones. En el log del gestor queda una línea con la forma de la petición rechazada (modelo, `max_tokens`, claves, tipos de herramienta y betas), nunca su contenido.
+Cuando Anthropic contesta que una organización no tiene saldo (`billing_error`, o un mensaje que empieza con `Your credit balance is too low`, `You have reached your specified API usage limit` o `Your organization has reached its spend limit`), el gestor prueba la siguiente organización de la lista. Si otra la acepta, las que la rechazaron quedan marcadas como agotadas. Si todas rechazan la misma petición, el gestor reenvía tal cual el error de Anthropic de la última (el cliente lo toma como falta de saldo y pasa a directo, ver la regla de abajo) y solo se marcan las que según la última foto ya no tenían saldo (o tienen tarjeta): si la foto dice que tienen, el problema es esa petición y no la organización, y marcarlas dejaría a todos los programas en 402. Solo los `POST` que gastan (`/v1/messages` y `/v1/messages/batches`) marcan organizaciones. En el log del gestor queda una línea con la forma de la petición rechazada (modelo, `max_tokens`, claves, tipos de herramienta y betas), nunca su contenido.
 
 Los ids de lotes, archivos y modelos en la ruta solo pueden llevar letras, números, `_` y `-` (hasta 120). Cualquier otra cosa, como un `%3F` o un `%23`, responde 404.
 
@@ -104,13 +104,14 @@ Todo lo que contesta Anthropic sale tal cual, con su código y su cuerpo. Por la
 
 Cada programa guarda dos cosas: su llave `pia_` y su propia llave de Anthropic, para hablar directo cuando el gestor no puede. La regla tiene que distinguir dos preguntas: si el error viene de Anthropic o del camino hacia Anthropic (el gestor, tu proxy inverso, un CDN), y si la petición ya pudo cobrarse.
 
-1. **Pasa a directo** cuando la petición no llegó al gestor o cuando el gestor responde un error que no viene de Anthropic. La petición se repite tal cual hacia `api.anthropic.com` con la llave de Anthropic del programa. Son tres casos:
+1. **Pasa a directo** cuando la petición no llegó al gestor, cuando el gestor responde un error que no viene de Anthropic o cuando el gestor no pudo cobrar. La petición se repite tal cual hacia `api.anthropic.com` con la llave de Anthropic del programa. Son cuatro casos:
    - **No llegó:** no se pudo conectar, o la petición no se pudo mandar entera (`ConnectError`, `ConnectTimeout`, `WriteError` y `WriteTimeout` de httpx). El gestor lee el cuerpo completo antes de hablar con Anthropic, así que no hay cobro.
    - **Error propio del gestor:** cualquier código cuyo `error.message` empieza con `pasarela-ia:` (tope del programa, sin crédito, base caída, llave inválida).
    - **Error de algo en medio:** cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic, con cualquier código. Por ejemplo el `502 Bad Gateway` de Traefik o el 502 vacío de Caddy con el gestor caído, un `500 Internal Server Error` del gestor roto, el 521, 522 o 523 de Cloudflare (no pudo llegar al gestor) o el 404 de un proxy que no abre la ruta.
+   - **El gestor no pudo cobrar:** el gestor reenvía tal cual un error de Anthropic, sin prefijo, que dice que ninguna de sus organizaciones pudo atender la petición. Es un `401` (Anthropic rechazó la llave de una organización del gestor, por ejemplo porque la revocaron) o la falta de saldo (todas las organizaciones la rechazaron por saldo y el gestor reenvió el error de la última). La falta de saldo se reconoce igual que en el gestor: un `402`, o un `400`, `403` o `429` con `error.type` `billing_error` o con un mensaje que empieza con `Your credit balance is too low`, `You have reached your specified API usage limit` o `Your organization has reached its spend limit`. Anthropic no cobró nada. Si el rechazo por saldo era de esa petición y no de las organizaciones, la paga la llave del programa.
 2. **Después del cambio, se queda 60 s en directo.** Pasado ese tiempo, la siguiente petición vuelve a probar el gestor. Si el gestor rechazó la llave `pia_` (401 con prefijo: llave rotada, dada de baja o mal copiada) se queda **600 s** y escribe una línea con `ALERTA`: es un error de configuración que no se arregla solo, el programa sigue funcionando con su llave de Anthropic y el gestor no ve ese gasto. Probar cada 60 s desde varios procesos juntaría llaves inválidas, y 20 en 10 minutos castigan la IP en la puerta pública, con todos los programas que salen por ella.
 3. **Si la petición ya salió y la respuesta no llega, nunca se repite en directo.** Es un timeout de lectura (`ReadTimeout`), una conexión cortada mientras se espera (`ReadError`, `RemoteProtocolError`) o el `524` de Cloudflare, que dice que la petición llegó al gestor y no hubo respuesta en 100 s (sale tal cual). El gestor pudo reenviarla a Anthropic y cobrarse; repetirla pagaría dos veces. El error sube al programa. **Tres seguidos abren el enfriamiento** de 60 s, como un cambio a directo. Una respuesta buena reinicia la cuenta.
-4. **Los errores que vienen de Anthropic se devuelven tal cual, con cualquier código** (400, 401, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su mismo código y su JSON (`{"type": "error", "error": {"type": ..., "message": ...}}`), sin prefijo: así se reconocen. No son una caída del gestor y no se repiten en directo; un `504 timeout_error` de Anthropic, además, pudo cobrarse.
+4. **Los demás errores que vienen de Anthropic se devuelven tal cual, con cualquier código** (400, 429, 500, 502, 503, 504, 529 y demás), salvo el 401 y la falta de saldo del punto 1. El gestor los reenvía con su mismo código y su JSON (`{"type": "error", "error": {"type": ..., "message": ...}}`), sin prefijo: así se reconocen. No son una caída del gestor y no se repiten en directo; un `504 timeout_error` de Anthropic, además, pudo cobrarse. Un error cuyo `error.message` empieza con `Sacbé (pasarela-ia):` también sale tal cual, con cualquier código, aunque sea 401 o 402: es un error del gestor que no se debe repetir, y esta regla le gana a la del punto 1.
 5. **La conexión al gestor tiene timeout de 3 s** y el cliente del gestor usa **`max_retries=0`**: el SDK no reintenta solo, la regla decide.
 
 | Qué pasó | Ejemplo | Qué hace |
@@ -119,7 +120,9 @@ Cada programa guarda dos cosas: su llave `pia_` y su propia llave de Anthropic, 
 | Error del gestor | `402 pasarela-ia: todas las fuentes están agotadas` | directo 60 s |
 | El gestor no reconoce la llave | `401 pasarela-ia: llave interna inválida` | directo 600 s y `ALERTA` |
 | Error de algo en medio | `502 Bad Gateway` de Traefik, `500` en texto | directo 60 s |
+| El gestor no pudo cobrar | `401 authentication_error` o `400 Your credit balance is too low` de Anthropic, sin prefijo | directo 60 s |
 | Error de Anthropic | `504 timeout_error`, `529 overloaded_error`, `400 invalid_request_error` | tal cual |
+| Error del gestor que no se repite | `402 Sacbé (pasarela-ia): el archivo o lote de esta petición vive en...` | tal cual |
 | Salió y no hubo respuesta | `ReadTimeout`, `RemoteProtocolError`, `524` de Cloudflare | sube el error; 3 seguidos, directo 60 s |
 
 Hay casos que la regla no puede separar. Si el gestor se reinicia a mitad de una petición detrás de un proxy, el proxy contesta 502 en texto y el cliente pasa a directo aunque el gestor ya la había reenviado; lo mismo con el `504` en texto de un proxy que se cansó de esperar. Y el gestor contesta con prefijo `502 pasarela-ia: no pude leer la respuesta de Anthropic` cuando Anthropic ya la recibió. En esos casos se puede pagar dos veces esa petición.
@@ -158,7 +161,11 @@ directo a api.anthropic.com, con la llave de Anthropic del programa. La regla es
     ENFRIAMIENTO_S en directo; ENFRIAMIENTO_LLAVE_S si el gestor rechazó la llave pia_ (401 con prefijo).
   - Si la petición ya salió y la respuesta no llega (timeout de lectura, conexión cortada o el 524 de Cloudflare),
     nunca se repite: pudo llegar a Anthropic y cobrarse. Tres seguidos abren el enfriamiento.
-  - Los errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código.
+  - También pasa a directo, con ENFRIAMIENTO_S, cuando el gestor no pudo cobrar y reenvía el error de Anthropic
+    sin prefijo: un 401 (Anthropic rechazó la llave de una organización del gestor) o la falta de saldo (todas sus
+    organizaciones la rechazaron por saldo). En los dos no se cobró nada.
+  - Los demás errores de Anthropic (su JSON de error, sin prefijo) se devuelven tal cual, con cualquier código. Uno
+    cuyo error.message empieza con «Sacbé (pasarela-ia):» es del gestor y no se repite: también sale tal cual.
   - El cliente del gestor tiene max_retries=0 y 3 s para conectar.
 
 Uso:
@@ -168,6 +175,7 @@ Uso:
         texto = "".join(s.text_stream)
 """
 import os
+import re
 import sys
 import threading
 import time
@@ -175,6 +183,10 @@ import time
 import anthropic
 
 PREFIJO = "pasarela-ia:"
+NO_REPETIR = "Sacbé (pasarela-ia):"   # errores deliberados del gestor que no se repiten: salen tal cual
+# Los mensajes con que Anthropic avisa la falta de saldo (los mismos que usa el gestor en pasarela/orden.py).
+PATRON_SALDO = re.compile(r"\s*(your credit balance is too low|you have reached your specified (workspace )?api usage limit"
+                          r"|your organization has reached its (spend|usage) limit)", re.I)
 ENFRIAMIENTO_S = 60.0
 ENFRIAMIENTO_LLAVE_S = 600.0
 TIMEOUTS_SEGUIDOS = 3
@@ -192,6 +204,18 @@ def _error(e: anthropic.APIStatusError):
     if isinstance(detalle, dict) and isinstance(detalle.get("type"), str) and isinstance(detalle.get("message"), str):
         return detalle
     return None
+
+
+def _sin_cobrar(status: int, detalle: dict) -> bool:
+    """Un error de Anthropic sin prefijo que dice que el gestor no pudo cobrar: Anthropic rechazó la llave de una de
+    sus organizaciones (401) o todas se quedaron sin saldo (402, o 400, 403 o 429 con billing_error o un mensaje de
+    saldo). «Sacbé (pasarela-ia):» le gana: es un error del gestor que no se repite."""
+    if detalle["message"].startswith(NO_REPETIR):
+        return False
+    if status in (401, 402):
+        return True
+    return status in (400, 403, 429) and (detalle["type"] == "billing_error"
+                                          or bool(PATRON_SALDO.match(detalle["message"])))
 
 
 def _abrir(resultado):
@@ -246,6 +270,9 @@ class ClienteConRespaldo:
         except anthropic.APIStatusError as e:
             detalle = _error(e)
             if detalle is not None and not detalle["message"].startswith(PREFIJO):
+                if _sin_cobrar(e.status_code, detalle):
+                    self._regresar()              # el gestor no pudo cobrar: directo, sin pagar dos veces
+                    return _abrir(fn(self.directo))
                 with self._candado:
                     self._timeouts = 0
                 raise                             # error de Anthropic: tal cual

@@ -22,7 +22,8 @@ class Falso:
     """Hace de red: decide qué contesta cada host y anota lo que se pidió."""
 
     def __init__(self, gestor, lib):
-        self.gestor = gestor  # Exception o (estado, cuerpo); la excepción se crea con la librería del caso
+        # nombre de una excepción (se crea con la librería del caso), o (estado, cuerpo) o (estado, cuerpo, cabeceras)
+        self.gestor = gestor
         self.lib = lib
         self.pedidas = []
 
@@ -32,10 +33,11 @@ class Falso:
             return self.lib.Response(200, json={"de": "directo"})
         if isinstance(self.gestor, str):
             raise getattr(self.lib, self.gestor)("falla de prueba")
-        estado, cuerpo = self.gestor
+        estado, cuerpo, *resto = self.gestor
+        cabeceras = resto[0] if resto else None
         if isinstance(cuerpo, bytes):
-            return self.lib.Response(estado, content=cuerpo)
-        return self.lib.Response(estado, json=cuerpo)
+            return self.lib.Response(estado, content=cuerpo, headers=cabeceras)
+        return self.lib.Response(estado, json=cuerpo, headers=cabeceras)
 
 
 @pytest.fixture
@@ -101,6 +103,15 @@ def de_anthropic(tipo, mensaje):
     return {"type": "error", "error": {"type": tipo, "message": mensaje}}
 
 
+def deliberado(tipo, mensaje):
+    """Un error del gestor que no se repite: sin el prefijo «pasarela-ia:» y con «Sacbé (pasarela-ia):» al inicio."""
+    return {"type": "error", "error": {"type": tipo, "message": "Sacbé (pasarela-ia): " + mensaje}}
+
+
+SALDO = ("Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or "
+         "purchase credits.")
+
+
 @pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
 @pytest.mark.parametrize("gestor", [
     "ConnectError", "ConnectTimeout", "WriteError", "WriteTimeout",
@@ -130,11 +141,67 @@ def test_llave_rechazada_regresa_con_alerta_y_enfriamiento_largo(cargar, pedir, 
 @pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
 @pytest.mark.parametrize("estado_http,tipo", [(429, "rate_limit_error"), (504, "timeout_error"), (503, "api_error"),
                                               (502, "api_error"), (529, "overloaded_error"),
-                                              (401, "authentication_error")])
+                                              (400, "invalid_request_error")])
 def test_error_de_anthropic_se_devuelve_tal_cual(cargar, pedir, lib, estado_http, tipo):
     mod, falso = cargar((estado_http, de_anthropic(tipo, "de Anthropic")))
     r = pedir(lib)
     assert r.status_code == estado_http and r.json()["error"]["message"] == "de Anthropic"
+    assert len(falso.pedidas) == 1 and mod.estado()["regresos"] == 0
+
+
+@pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
+@pytest.mark.parametrize("estado_http,tipo,mensaje", [
+    (400, "invalid_request_error", "prompt is too long: 250000 tokens > 200000 maximum"),
+    (429, "rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit"),
+    (400, "invalid_request_error", "billing: Extra inputs are not permitted"),
+    (500, "api_error", "Your credit balance is too low"),        # un 500 no es falta de saldo, igual que en el gestor
+])
+def test_error_de_anthropic_que_no_es_de_saldo_sale_tal_cual(cargar, pedir, lib, estado_http, tipo, mensaje):
+    mod, falso = cargar((estado_http, de_anthropic(tipo, mensaje)))
+    r = pedir(lib)
+    assert r.status_code == estado_http and r.json()["error"]["message"] == mensaje
+    assert len(falso.pedidas) == 1 and mod.estado()["regresos"] == 0
+
+
+@pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
+@pytest.mark.parametrize("estado_http,cuerpo,motivo", [
+    # Anthropic rechazó la llave de la organización del gestor (revocada): no se cobró nada
+    (401, de_anthropic("authentication_error", "invalid x-api-key"), "cuenta_rechazada"),
+    # todas las organizaciones del gestor rechazaron por saldo y el gestor reenvió el error de la última
+    (400, de_anthropic("invalid_request_error", SALDO), "sin_saldo"),
+    (402, de_anthropic("billing_error", "This organization has no credit."), "sin_saldo"),
+    (429, de_anthropic("billing_error", "billing problem"), "sin_saldo"),
+    (403, de_anthropic("permission_error", "Your organization has reached its spend limit."), "sin_saldo"),
+])
+def test_sin_saldo_o_cuenta_rechazada_en_el_gestor_va_directo(cargar, pedir, lib, capsys, estado_http, cuerpo,
+                                                               motivo):
+    mod, falso = cargar((estado_http, cuerpo))
+    assert pedir(lib).json() == {"de": "directo"}
+    assert falso.pedidas[-1] == ("api.anthropic.com", "/v1/messages", "directa", b'{"m": 1}')
+    assert mod.estado()["regresos"] == 1 and mod.estado()["llave_rechazada"] == 0
+    err = capsys.readouterr().err
+    assert f"motivo={motivo} estado={estado_http}" in err and "ALERTA" not in err
+    assert 0 < mod._estado["hasta"] - mod.time.monotonic() <= mod.ENFRIAMIENTO_S     # enfriamiento normal
+    pedir(lib)
+    assert [p[0] for p in falso.pedidas].count("pasarela-ia-api") == 1
+
+
+def test_el_patron_de_saldo_es_el_del_gestor(cargar):
+    """El parche no puede importar el servidor: copia PATRON_SALDO de pasarela/orden.py y debe ir igual."""
+    from pasarela.orden import PATRON_SALDO
+    mod, _ = cargar((200, {}))
+    assert (mod.PATRON_SALDO.pattern, mod.PATRON_SALDO.flags) == (PATRON_SALDO.pattern, PATRON_SALDO.flags)
+
+
+@pytest.mark.parametrize("pedir", [_pedir_sync, _pedir_async])
+@pytest.mark.parametrize("estado_http,tipo", [(402, "billing_error"), (500, "api_error"),
+                                              (401, "authentication_error")])
+def test_un_error_deliberado_del_gestor_sale_tal_cual_y_no_se_repite(cargar, pedir, lib, estado_http, tipo):
+    """«Sacbé (pasarela-ia):» le gana a la regla del 401 y a la de saldo: el gestor no quiere que se repita."""
+    mod, falso = cargar((estado_http, deliberado(tipo, "esto no se repite solo"), {"x-should-retry": "false"}))
+    r = pedir(lib)
+    assert r.status_code == estado_http and r.headers["x-should-retry"] == "false"
+    assert r.json()["error"]["message"] == "Sacbé (pasarela-ia): esto no se repite solo"
     assert len(falso.pedidas) == 1 and mod.estado()["regresos"] == 0
 
 

@@ -48,10 +48,10 @@ Todo lo demás es el SDK de siempre: streaming (`create(stream=True)` y `message
 
 Solo `POST /v1/messages` y `POST /v1/messages/count_tokens` van al gestor, con la llave `pia_`. Lo demás (lotes, archivos, modelos) sale directo a Anthropic. La regla es la de [docs/conectar-programas.md](../docs/conectar-programas.md) y vive en el transporte HTTP, así que aplica igual a `create`, `create(stream=True)` y `messages.stream()`:
 
-1. **Pasa a directo** con tu llave de Anthropic cuando la petición no llegó al gestor (no conectó o no se pudo mandar) o cuando el gestor responde un error que no viene de Anthropic: uno propio, cuyo mensaje empieza con `pasarela-ia:` (por ejemplo, el programa llegó a su tope), o uno de algo en medio, como el `502 Bad Gateway` de tu proxy con el gestor caído (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic).
+1. **Pasa a directo** con tu llave de Anthropic cuando la petición no llegó al gestor (no conectó o no se pudo mandar) o cuando el gestor responde un error que no viene de Anthropic: uno propio, cuyo mensaje empieza con `pasarela-ia:` (por ejemplo, el programa llegó a su tope), o uno de algo en medio, como el `502 Bad Gateway` de tu proxy con el gestor caído (cuerpo vacío, HTML, texto o JSON sin la forma de error de Anthropic). También pasa a directo cuando el gestor no pudo cobrar y reenvía el error de Anthropic sin prefijo: un `401` (Anthropic rechazó la llave de una organización del gestor, por ejemplo revocada) o la falta de saldo (todas sus organizaciones la rechazaron por saldo: `402`, o `400`, `403` o `429` con `billing_error` o un mensaje como `Your credit balance is too low`). Ahí Anthropic no cobró nada.
 2. **Se queda 60 s en directo** y después vuelve a probar el gestor. Si el gestor rechazó tu llave `pia_` (401 con prefijo), se queda **600 s** y escribe una `ALERTA`: revisa `SACBE_LLAVE`.
 3. **Si la petición ya salió y la respuesta no llega, no se manda a directo.** Es un timeout de lectura, una conexión cortada mientras espera (`ReadTimeout`, `ReadError`, `RemoteProtocolError`) o el `524` de Cloudflare (llegó al gestor y no hubo respuesta en 100 s): el gestor pudo reenviarla a Anthropic y cobrarse. Tres seguidos abren los 60 s de directo.
-4. **Los errores de Anthropic llegan tal cual, con cualquier código** (400, 401, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su código y su JSON de error, sin prefijo: así se distinguen de los del gestor. Un `504 timeout_error` de Anthropic no es una caída del gestor.
+4. **Los demás errores de Anthropic llegan tal cual, con cualquier código** (400, 429, 500, 502, 503, 504, 529 y demás). El gestor los reenvía con su código y su JSON de error, sin prefijo: así se distinguen de los del gestor. Un `504 timeout_error` de Anthropic no es una caída del gestor. Un error cuyo mensaje empieza con `Sacbé (pasarela-ia):` también llega tal cual, con cualquier código, aunque sea 401 o 402: es del gestor y no se debe repetir.
 5. **Para conectar con el gestor espera 3 s** como máximo.
 
 | El gestor contesta | Qué hace |
@@ -60,7 +60,9 @@ Solo `POST /v1/messages` y `POST /v1/messages/count_tokens` van al gestor, con l
 | `402 pasarela-ia: todas las fuentes están agotadas` | directo 60 s |
 | `401 pasarela-ia: llave interna inválida` | directo 600 s y `ALERTA` |
 | `502 Bad Gateway` (texto del proxy) | directo 60 s |
+| `401 authentication_error` o `400 Your credit balance is too low` (de Anthropic, sin prefijo) | directo 60 s |
 | `504 {"error": {"type": "timeout_error", ...}}` (de Anthropic) | tal cual |
+| `402 Sacbé (pasarela-ia): ...` (del gestor, no se repite) | tal cual |
 | Se corta mientras espera la respuesta | sube el error |
 
 Cada cambio a directo se anota en stderr: `sacbe: regreso a conexion directa (motivo=... estado=...)`. Para ver cómo va dentro del programa: `sacbe.estado()`, con `enrutadas`, `regresos`, `en_directo`, `timeouts_seguidos`, `llave_rechazada` (más de 0 es un error de configuración) y el `ultimo_motivo` y `ultimo_estado` del último cambio.
